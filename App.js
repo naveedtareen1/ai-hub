@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { View, Text, TextInput, Button, FlatList, StyleSheet, TouchableOpacity, SafeAreaView, KeyboardAvoidingView, Platform, ScrollView, Modal, Alert, Animated, LayoutAnimation, UIManager, Dimensions } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getFirestore, collection, addDoc, onSnapshot, query, orderBy, limit, serverTimestamp, where, getDocs } from 'firebase/firestore';
+import { getFirestore, collection, doc, addDoc, setDoc, getDoc, onSnapshot, query, orderBy, limit, serverTimestamp } from 'firebase/firestore';
 
 if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
   UIManager.setLayoutAnimationEnabledExperimental(true);
@@ -11,31 +11,14 @@ if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental
 const BRAND_NAME = 'Naveed Tareen AI Team';
 const DRAWER_WIDTH = Math.min(320, Dimensions.get('window').width * 0.85);
 
-// Account-based agent roster. Each instance has its own id, its own saved
-// API key (AsyncStorage key `aihub_key_<id>`) and its own private chat.
-const INITIAL_AGENTS = [
-  { id: 'kyro', name: 'Kyro', handle: '@kyro', provider: 'anthropic', account: null, role: 'Claude — your lead AI agent', color: '#4f46e5', color2: '#8b5cf6', initials: 'K' },
-  { id: 'gemini_plus', name: 'Gemini Plus', handle: '@geminiplus', provider: 'gemini', account: 'tareennaveedk@gmail.com', role: 'Gemini — Plus account', color: '#4285f4', color2: '#9b72cb', initials: 'G+' },
-  { id: 'gemini_pro', name: 'Gemini Pro', handle: '@geminipro', provider: 'gemini', account: 'ktareenan@gmail.com', role: 'Gemini — Pro account', color: '#1a73e8', color2: '#9334e6', initials: 'GP' },
-  { id: 'chatgpt', name: 'ChatGPT', handle: '@chatgpt', provider: 'openai', account: 'tareennaveedk@gmail.com', role: 'ChatGPT — OpenAI account', color: '#10a37f', color2: '#0b6e4f', initials: 'C' },
-];
-
-const PROVIDER_LABEL = {
-  anthropic: 'Anthropic · Claude',
-  gemini: 'Google · Gemini API',
-  openai: 'OpenAI · ChatGPT',
-};
-
 const INITIAL_USER = { id: 'user_1', name: 'Naveed' };
-
-const keyStorageId = (agentId) => `aihub_key_${agentId}`;
 
 // ---------------------------------------------------------------------------
 // Shared group room — Firebase / Firestore.
 // The config is baked in on purpose: every install of the app connects to
 // the SAME group room automatically (WhatsApp-style), no server setup screen.
-// Only the GROUP chat ('main') syncs through Firestore; private agent chats
-// stay local to the device.
+// There is exactly ONE conversation: the dashboard group chat, stored in
+// 'group_messages'. The shared member roster lives in 'members'.
 // ---------------------------------------------------------------------------
 const firebaseConfig = {
   apiKey: "AIzaSyCTjOaYUBHukPJpD5l00w27XbRboJblmBE",
@@ -55,6 +38,7 @@ try {
 }
 
 const GROUP_COLLECTION = 'group_messages';
+const MEMBERS_COLLECTION = 'members';
 
 function makeClientId() {
   return 'dev-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
@@ -67,6 +51,12 @@ function nameColor(name) {
   let h = 0;
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
   return NAME_COLORS[h % NAME_COLORS.length];
+}
+
+function initialsFor(name) {
+  const parts = String(name || '?').trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return '?';
+  return parts.slice(0, 2).map(w => w[0].toUpperCase()).join('');
 }
 
 // Convert one Firestore group_messages document into the UI message shape.
@@ -84,7 +74,6 @@ function fsDocToMessage(docSnap, myClientId) {
       : (d.clientId && d.clientId === myClientId ? INITIAL_USER.id : 'remote_' + (d.clientId || d.sender || 'user')),
     senderName: d.sender || (isAgent ? 'Agent' : 'Someone'),
     text: d.text || '',
-    chatId: 'main',
     timestamp: ts ? new Date(ts).toLocaleTimeString() : new Date().toLocaleTimeString(),
     sortTs: ts != null ? ts : Number.MAX_SAFE_INTEGER,
     isBot: isAgent,
@@ -96,124 +85,30 @@ function fsDocToMessage(docSnap, myClientId) {
   };
 }
 
-// Build a clean, alternating user/assistant history (last ~10 messages)
-// from one chat, in the voice of the agent that is about to reply.
-function buildHistory(chatMessages, agent) {
-  const raw = chatMessages
-    .filter(m => !m.isNotice && !m.isError)
-    .slice(-10)
-    .map(m => {
-      if (m.senderId === INITIAL_USER.id) return { role: 'user', text: m.text };
-      if (m.senderId === agent.id) return { role: 'assistant', text: m.text };
-      return { role: 'user', text: `${m.senderName}: ${m.text}` };
-    });
-  const merged = [];
-  for (const turn of raw) {
-    const last = merged[merged.length - 1];
-    if (last && last.role === turn.role) last.text += '\n' + turn.text;
-    else merged.push({ ...turn });
-  }
-  while (merged.length && merged[0].role === 'assistant') merged.shift();
-  return merged;
+// Convert one Firestore members document into the UI member shape.
+function fsDocToMember(docSnap) {
+  const d = docSnap.data() || {};
+  return {
+    id: docSnap.id,
+    name: d.name || 'Member',
+    kind: d.kind === 'agent' ? 'agent' : 'person',
+    role: d.role || null,
+    clientId: d.clientId || null,
+  };
 }
 
-async function readError(res, providerName) {
-  const data = await res.json().catch(() => null);
-  const msg = data?.error?.message || data?.error?.status || null;
-  return new Error(msg ? `${providerName}: ${msg}` : `${providerName} error (HTTP ${res.status})`);
-}
-
-// One real API call per provider, using the agent instance's own key.
-async function fetchAgentReply(agent, apiKey, history) {
-  if (agent.provider === 'gemini') {
-    const contents = history.map(t => ({
-      role: t.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: t.text }],
-    }));
-    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-      body: JSON.stringify({ contents }),
-    });
-    if (!res.ok) throw await readError(res, 'Gemini');
-    const data = await res.json();
-    const text = (data?.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
-    if (!text) throw new Error('Gemini returned an empty response.');
-    return text;
-  }
-  if (agent.provider === 'openai') {
-    const messages = history.map(t => ({ role: t.role, content: t.text }));
-    const res = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify({ model: 'gpt-4o-mini', messages }),
-    });
-    if (!res.ok) throw await readError(res, 'OpenAI');
-    const data = await res.json();
-    const text = data?.choices?.[0]?.message?.content?.trim();
-    if (!text) throw new Error('ChatGPT returned an empty response.');
-    return text;
-  }
-  if (agent.provider === 'anthropic') {
-    const messages = history.map(t => ({ role: t.role, content: t.text }));
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01',
-        'anthropic-dangerous-direct-browser-access': 'true',
-      },
-      body: JSON.stringify({ model: 'claude-sonnet-4-5', max_tokens: 1024, messages }),
-    });
-    if (!res.ok) throw await readError(res, 'Anthropic');
-    const data = await res.json();
-    const text = (data?.content || []).filter(b => b.type === 'text').map(b => b.text).join('').trim();
-    if (!text) throw new Error('Kyro returned an empty response.');
-    return text;
-  }
-  throw new Error('This agent is not connected to an AI provider yet.');
-}
-
-function AgentAvatar({ agent, size = 40, showDot = true }) {
-  const innerSize = size - 5;
+// Circular avatar with initials — used for members everywhere, and for
+// agent messages in the chat. Persons and agents look the same; agents
+// get a small "agent" tag next to their name instead.
+function MemberAvatar({ name, size = 40 }) {
   return (
-    <View style={{ width: size, height: size }}>
-      <View style={{ position: 'absolute', right: 0, bottom: 0, width: size - 2, height: size - 2, borderRadius: size / 2, backgroundColor: agent.color2 }} />
-      <View style={{ position: 'absolute', left: 0, top: 0, width: innerSize, height: innerSize, borderRadius: innerSize / 2, backgroundColor: agent.color, alignItems: 'center', justifyContent: 'center' }}>
-        <Text style={{ color: 'white', fontWeight: 'bold', fontSize: Math.max(10, innerSize * (agent.initials.length > 1 ? 0.32 : 0.44)) }}>{agent.initials}</Text>
-      </View>
-      {showDot && (
-        <View style={{ position: 'absolute', right: -1, bottom: -1, width: Math.max(9, size * 0.3), height: Math.max(9, size * 0.3), borderRadius: size * 0.15, backgroundColor: '#25d366', borderWidth: 2, borderColor: 'white' }} />
-      )}
+    <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: nameColor(name), alignItems: 'center', justifyContent: 'center' }}>
+      <Text style={{ color: 'white', fontWeight: 'bold', fontSize: Math.max(11, size * 0.38) }}>{initialsFor(name)}</Text>
     </View>
   );
 }
 
-function TypingDots({ color = '#128c7e' }) {
-  const dots = useRef([new Animated.Value(0.25), new Animated.Value(0.25), new Animated.Value(0.25)]).current;
-  useEffect(() => {
-    const anims = dots.map((d, i) => Animated.loop(
-      Animated.sequence([
-        Animated.delay(i * 150),
-        Animated.timing(d, { toValue: 1, duration: 260, useNativeDriver: true }),
-        Animated.timing(d, { toValue: 0.25, duration: 260, useNativeDriver: true }),
-        Animated.delay((2 - i) * 150),
-      ])
-    ));
-    anims.forEach(a => a.start());
-    return () => anims.forEach(a => a.stop());
-  }, [dots]);
-  return (
-    <View style={{ flexDirection: 'row', alignItems: 'center', paddingVertical: 4 }}>
-      {dots.map((d, i) => (
-        <Animated.View key={i} style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: color, marginRight: i < 2 ? 5 : 0, opacity: d, transform: [{ scale: d }] }} />
-      ))}
-    </View>
-  );
-}
-
-function MessageItem({ item, isMe, agent, labelColor }) {
+function MessageItem({ item, isMe, avatarName }) {
   const anim = useRef(new Animated.Value(0)).current;
   useEffect(() => {
     Animated.timing(anim, { toValue: 1, duration: 260, useNativeDriver: true }).start();
@@ -230,13 +125,12 @@ function MessageItem({ item, isMe, agent, labelColor }) {
       </Animated.View>
     );
   }
-  const bubbleStyle = item.isNotice ? styles.noticeMessage : item.isError ? styles.errorMessage : styles.botMessage;
   return (
     <Animated.View style={[styles.botRow, { opacity: anim, transform: [{ translateY }] }]}>
-      {agent && <AgentAvatar agent={agent} size={30} showDot={false} />}
-      <View style={[styles.messageBubble, bubbleStyle, { marginLeft: agent ? 8 : 0 }]}>
-        <Text style={[styles.messageSender, { color: agent ? agent.color : (labelColor || '#555') }]}>{item.senderName}</Text>
-        <Text style={[styles.messageText, item.isError && { color: '#7a1f1f' }]}>{item.text}</Text>
+      {avatarName && <MemberAvatar name={avatarName} size={30} />}
+      <View style={[styles.messageBubble, styles.botMessage, { marginLeft: avatarName ? 8 : 0 }]}>
+        <Text style={[styles.messageSender, { color: nameColor(item.senderName) }]}>{item.senderName}</Text>
+        <Text style={styles.messageText}>{item.text}</Text>
         <Text style={styles.messageTime}>{item.timestamp}</Text>
       </View>
     </Animated.View>
@@ -244,48 +138,28 @@ function MessageItem({ item, isMe, agent, labelColor }) {
 }
 
 export default function App() {
-  const [agents, setAgents] = useState(INITIAL_AGENTS);
-  const [activeChat, setActiveChat] = useState('main'); // 'main' or agent ID
-  const [messages, setMessages] = useState([]);
+  const [messages, setMessages] = useState([]); // local-only extras (offline sends)
   const [inputText, setInputText] = useState('');
   const [isAddAgentModalVisible, setAddAgentModalVisible] = useState(false);
-  const [newAgentName, setNewAgentName] = useState('');
-  const [newAgentEndpoint, setNewAgentEndpoint] = useState('');
-  const [apiKeys, setApiKeys] = useState({});
+  const [newMemberName, setNewMemberName] = useState('');
+  const [newMemberRole, setNewMemberRole] = useState('');
   const [isSettingsVisible, setSettingsVisible] = useState(false);
   const [settingsDraft, setSettingsDraft] = useState({});
-  const [typingAgents, setTypingAgents] = useState({}); // chatId -> [agentId]
   const [drawerVisible, setDrawerVisible] = useState(false);
   const drawerAnim = useRef(new Animated.Value(0)).current;
   const flatListRef = useRef(null);
+  const inputRef = useRef(null);
   // Shared group room state.
   const [userName, setUserName] = useState(INITIAL_USER.name);
   const [clientId, setClientId] = useState(null);
+  const [identityLoaded, setIdentityLoaded] = useState(false);
   const [groupMessages, setGroupMessages] = useState([]);
   const [groupOnline, setGroupOnline] = useState(false);
+  const [members, setMembers] = useState([]);
+  const [localMembers, setLocalMembers] = useState([]); // agents added while offline
   const clientIdRef = useRef(null);
   const userNameRef = useRef(INITIAL_USER.name);
-  const apiKeysRef = useRef({});
-  const agentsRef = useRef(INITIAL_AGENTS);
-  const groupMessagesRef = useRef([]);
   const groupOnlineRef = useRef(false);
-  const processedRef = useRef(new Set()); // group doc ids already considered for replies
-  const firstSnapshotRef = useRef(true);
-  const maybeRespondRef = useRef(null);
-
-  // Load saved API keys (one per agent instance) from on-device storage.
-  useEffect(() => {
-    (async () => {
-      try {
-        const entries = await Promise.all(
-          INITIAL_AGENTS.map(async a => [a.id, await AsyncStorage.getItem(keyStorageId(a.id))])
-        );
-        const loaded = {};
-        entries.forEach(([id, v]) => { if (v) loaded[id] = v; });
-        setApiKeys(loaded);
-      } catch (e) { /* storage unavailable — keys simply stay unset */ }
-    })();
-  }, []);
 
   // Load (or create) this device's stable client id and the user's
   // display name for the shared group room.
@@ -305,16 +179,14 @@ export default function App() {
           setUserName(savedName.trim());
         }
       } catch (e) { /* storage unavailable — defaults stay in place */ }
+      setIdentityLoaded(true);
     })();
   }, []);
 
-  // Keep refs in sync for use inside the Firestore subscription callbacks.
-  useEffect(() => { apiKeysRef.current = apiKeys; }, [apiKeys]);
-  useEffect(() => { agentsRef.current = agents; }, [agents]);
   useEffect(() => { userNameRef.current = userName; }, [userName]);
 
-  // Subscribe to the shared group room. Firestore becomes the source of
-  // truth for the group chat; on error we simply stay in local-only mode.
+  // Subscribe to the shared group room. Firestore is the source of truth
+  // for the chat; on error we simply stay in local-only mode.
   useEffect(() => {
     if (!db) { groupOnlineRef.current = false; setGroupOnline(false); return; }
     let unsub = null;
@@ -324,22 +196,7 @@ export default function App() {
         groupOnlineRef.current = true;
         setGroupOnline(true);
         const msgs = snap.docs.map(d => fsDocToMessage(d, clientIdRef.current)).reverse();
-        groupMessagesRef.current = msgs;
         setGroupMessages(msgs);
-        if (firstSnapshotRef.current) {
-          // Everything in the first snapshot is history — never reply to it.
-          snap.docs.forEach(d => processedRef.current.add(d.id));
-          firstSnapshotRef.current = false;
-        } else {
-          snap.docChanges().forEach(ch => {
-            if (ch.type !== 'added' || processedRef.current.has(ch.doc.id)) return;
-            processedRef.current.add(ch.doc.id);
-            const data = ch.doc.data() || {};
-            if (data.senderType === 'user' && maybeRespondRef.current) {
-              maybeRespondRef.current(ch.doc.id, data);
-            }
-          });
-        }
       }, () => {
         groupOnlineRef.current = false;
         setGroupOnline(false);
@@ -350,6 +207,48 @@ export default function App() {
     }
     return () => { if (unsub) unsub(); };
   }, []);
+
+  // Subscribe to the shared member roster.
+  useEffect(() => {
+    if (!db) return;
+    let unsub = null;
+    try {
+      const q = query(collection(db, MEMBERS_COLLECTION), orderBy('createdAt', 'asc'));
+      unsub = onSnapshot(q, (snap) => {
+        setMembers(snap.docs.map(d => fsDocToMember(d)));
+      }, () => { /* roster unavailable — local members still show */ });
+    } catch (e) { /* roster unavailable — local members still show */ }
+    return () => { if (unsub) unsub(); };
+  }, []);
+
+  // Upsert THIS device's person member, keyed by clientId so each device
+  // has exactly one roster entry. createdAt is set only on first create so
+  // the roster order stays stable; later runs just refresh the name.
+  useEffect(() => {
+    if (!db || !clientId || !identityLoaded) return;
+    (async () => {
+      try {
+        const ref = doc(db, MEMBERS_COLLECTION, clientId);
+        const snap = await getDoc(ref);
+        if (snap.exists()) {
+          await setDoc(ref, { name: userName, kind: 'person', clientId }, { merge: true });
+        } else {
+          await setDoc(ref, { name: userName, kind: 'person', clientId, createdAt: serverTimestamp() });
+        }
+      } catch (e) { /* roster write failed — chat still works */ }
+    })();
+  }, [clientId, userName, identityLoaded]);
+
+  const allMembers = (() => {
+    const seen = new Set();
+    const merged = [];
+    [...members, ...localMembers].forEach(m => {
+      if (seen.has(m.id)) return;
+      seen.add(m.id);
+      merged.push(m);
+    });
+    return merged;
+  })();
 
   const openDrawer = () => {
     setDrawerVisible(true);
@@ -363,143 +262,26 @@ export default function App() {
   const drawerTranslateX = drawerAnim.interpolate({ inputRange: [0, 1], outputRange: [-DRAWER_WIDTH - 10, 0] });
   const backdropOpacity = drawerAnim.interpolate({ inputRange: [0, 1], outputRange: [0, 0.45] });
 
-  const pushMessage = (msg) => {
-    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-    setMessages(prev => [...prev, { sortTs: Date.now(), ...msg }]);
-  };
-
-  const setTyping = (chatId, agentId, on) => {
-    setTypingAgents(prev => {
-      const list = prev[chatId] || [];
-      const next = on ? [...list, agentId] : list.filter(id => id !== agentId);
-      return { ...prev, [chatId]: next };
-    });
-  };
-
-  const requestReply = async (agent, chatId, historySource) => {
-    const stamp = () => new Date().toLocaleTimeString();
-    if (!agent.provider) {
-      pushMessage({
-        id: `${Date.now()}-${agent.id}`, senderId: agent.id, senderName: agent.name,
-        text: `${agent.name} is a custom agent and is not connected to an AI provider yet, so it cannot reply.`,
-        chatId, timestamp: stamp(), isBot: true, isNotice: true,
-      });
-      return;
-    }
-    const apiKey = (apiKeys[agent.id] || '').trim();
-    if (!apiKey) {
-      pushMessage({
-        id: `${Date.now()}-${agent.id}`, senderId: agent.id, senderName: agent.name,
-        text: `No API key saved for ${agent.name} yet. Open the menu (top-left) → Settings and add the ${PROVIDER_LABEL[agent.provider]} key${agent.account ? ` for ${agent.account}` : ''} — then I can reply for real.`,
-        chatId, timestamp: stamp(), isBot: true, isNotice: true,
-      });
-      return;
-    }
-    setTyping(chatId, agent.id, true);
-    try {
-      const history = buildHistory(historySource.filter(m => m.chatId === chatId), agent);
-      const reply = await fetchAgentReply(agent, apiKey, history);
-      pushMessage({
-        id: `${Date.now()}-${agent.id}`, senderId: agent.id, senderName: agent.name,
-        text: reply, chatId, timestamp: stamp(), isBot: true,
-      });
-    } catch (e) {
-      const msg = (e && e.message ? e.message : 'Network error — please check your connection.').slice(0, 240);
-      pushMessage({
-        id: `${Date.now()}-${agent.id}`, senderId: agent.id, senderName: agent.name,
-        text: `Something went wrong: ${msg}`, chatId, timestamp: stamp(), isBot: true, isError: true,
-      });
-    } finally {
-      setTyping(chatId, agent.id, false);
-    }
-  };
-
-  // Shared-group responder: a NEW user message arrived in the room (from
-  // any device). This device answers a mentioned agent ONLY if it holds
-  // that agent's key itself; otherwise it stays silent in the room.
-  // Duplicate protection: a reply doc carries respondsTo = the triggering
-  // doc id, and we check for an existing one before generating.
-  const maybeRespondToGroupMessage = async (docId, data) => {
-    if (!db) return;
-    const lower = (data.text || '').toLowerCase();
-    const mentioned = agentsRef.current.filter(a => a.provider && a.handle && lower.includes(a.handle));
-    for (const agent of mentioned) {
-      const apiKey = (apiKeysRef.current[agent.id] || '').trim();
-      if (!apiKey) continue; // no key on THIS device — stay silent in the group
-      try {
-        const dupQ = query(
-          collection(db, GROUP_COLLECTION),
-          where('respondsTo', '==', docId),
-          where('agentId', '==', agent.id),
-          limit(1)
-        );
-        const dup = await getDocs(dupQ);
-        if (!dup.empty) continue; // someone already answered as this agent
-        setTyping('main', agent.id, true);
-        const history = buildHistory(groupMessagesRef.current, agent);
-        const reply = await fetchAgentReply(agent, apiKey, history);
-        await addDoc(collection(db, GROUP_COLLECTION), {
-          text: reply,
-          sender: agent.name,
-          senderType: 'agent',
-          agentId: agent.id,
-          clientId: clientIdRef.current || 'unknown',
-          respondsTo: docId,
-          createdAt: serverTimestamp(),
-        });
-      } catch (e) {
-        // Reply failures stay local — never posted to the shared room.
-        const msg = (e && e.message ? e.message : 'Network error — please check your connection.').slice(0, 240);
-        pushMessage({
-          id: `${Date.now()}-${agent.id}`, senderId: agent.id, senderName: agent.name,
-          text: `Something went wrong: ${msg}`, chatId: 'main', timestamp: new Date().toLocaleTimeString(), isBot: true, isError: true, localOnly: true,
-        });
-      } finally {
-        setTyping('main', agent.id, false);
-      }
-    }
-  };
-  maybeRespondRef.current = maybeRespondToGroupMessage;
-
   const sendLocal = (text) => {
     const newMessage = {
       id: Date.now().toString(),
       senderId: INITIAL_USER.id,
       senderName: userName,
       text,
-      chatId: activeChat,
       timestamp: new Date().toLocaleTimeString(),
       sortTs: Date.now(),
     };
-
-    const updated = [...messages, newMessage];
     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-    setMessages(updated);
-    setInputText('');
-
-    // Route the reply: in the group Dashboard, every @mentioned agent
-    // instance answers (@kyro, @geminiplus, @geminipro, @chatgpt, ...).
-    // In a private chat, that chat's agent answers.
-    let responders = [];
-    if (activeChat === 'main') {
-      const lower = text.toLowerCase();
-      responders = agents.filter(a => a.handle && lower.includes(a.handle));
-      if (!responders.length) return;
-    } else {
-      const a = agents.find(x => x.id === activeChat);
-      if (a) responders = [a];
-    }
-    responders.forEach(agent => { requestReply(agent, activeChat, updated); });
+    setMessages(prev => [...prev, newMessage]);
   };
 
   const sendMessage = () => {
     const text = inputText.trim();
     if (!text) return;
-    // Group chat while connected: write to Firestore — the subscription
-    // delivers it back to every device, including this one. Agent replies
-    // are handled by the subscription responder. If the write fails, fall
-    // back to the local-only behaviour.
-    if (activeChat === 'main' && db && groupOnlineRef.current) {
+    // While connected: write to Firestore — the subscription delivers it
+    // back to every device, including this one. If the write fails, fall
+    // back to a local-only message.
+    if (db && groupOnlineRef.current) {
       setInputText('');
       addDoc(collection(db, GROUP_COLLECTION), {
         text,
@@ -510,37 +292,41 @@ export default function App() {
       }).catch(() => { sendLocal(text); });
       return;
     }
+    setInputText('');
     sendLocal(text);
   };
 
-  const addAgent = () => {
-    if (!newAgentName.trim() || !newAgentEndpoint.trim()) {
-        Alert.alert("Error", "Please fill in all fields.");
-        return;
+  // Add Agent now only registers a name (+ optional role) in the SHARED
+  // roster — no endpoint, no API key. Everyone sees the new member.
+  const addAgent = async () => {
+    const name = newMemberName.trim();
+    if (!name) {
+      Alert.alert('Error', 'Please give the agent a name.');
+      return;
     }
-    const newAgent = {
-        id: newAgentName.toLowerCase().replace(/\s+/g, '_'),
-        name: newAgentName,
-        handle: '@' + newAgentName.toLowerCase().replace(/[^a-z0-9]/g, ''),
-        provider: null,
-        account: null,
-        role: 'Custom Agent',
-        api_endpoint: newAgentEndpoint,
-        color: '#ff9800',
-        color2: '#f57c00',
-        initials: newAgentName.trim().split(/\s+/).slice(0, 2).map(w => w[0].toUpperCase()).join(''),
-    };
-    setAgents(prev => [...prev, newAgent]);
-    setAddAgentModalVisible(false);
-    setNewAgentName('');
-    setNewAgentEndpoint('');
-    Alert.alert("Success", `${newAgentName} added to contacts!`);
+    const role = newMemberRole.trim() || null;
+    try {
+      if (db) {
+        await addDoc(collection(db, MEMBERS_COLLECTION), {
+          name,
+          kind: 'agent',
+          role,
+          createdAt: serverTimestamp(),
+        });
+      } else {
+        setLocalMembers(prev => [...prev, { id: 'local-' + Date.now().toString(36), name, kind: 'agent', role, clientId: null }]);
+      }
+      setAddAgentModalVisible(false);
+      setNewMemberName('');
+      setNewMemberRole('');
+      Alert.alert('Success', `${name} added to the team!`);
+    } catch (e) {
+      Alert.alert('Error', 'Could not add the agent. Please try again.');
+    }
   };
 
   const openSettings = () => {
-    const draft = { __userName: userName };
-    agents.forEach(a => { if (a.provider) draft[a.id] = apiKeys[a.id] || ''; });
-    setSettingsDraft(draft);
+    setSettingsDraft({ __userName: userName });
     setSettingsVisible(true);
   };
 
@@ -552,105 +338,79 @@ export default function App() {
       userNameRef.current = finalName;
       if (nm) await AsyncStorage.setItem('aihub_user_name', nm);
       else await AsyncStorage.removeItem('aihub_user_name');
-      const cleaned = {};
-      for (const a of agents) {
-        if (!a.provider) continue;
-        const v = (settingsDraft[a.id] || '').trim();
-        cleaned[a.id] = v;
-        if (v) await AsyncStorage.setItem(keyStorageId(a.id), v);
-        else await AsyncStorage.removeItem(keyStorageId(a.id));
-      }
-      setApiKeys(prev => ({ ...prev, ...cleaned }));
       setSettingsVisible(false);
-      Alert.alert('Saved', 'API keys saved on this device.');
+      Alert.alert('Saved', 'Your name has been saved.');
     } catch (e) {
-      Alert.alert('Error', 'Could not save the keys on this device.');
+      Alert.alert('Error', 'Could not save your name on this device.');
     }
   };
 
-  const selectChat = (chatId) => {
-    setActiveChat(chatId);
-    closeDrawer();
-  };
-
-  const insertMention = (agent) => {
+  // Tapping a member inserts a plain-text mention into the group input.
+  const insertMention = (member) => {
     setInputText(prev => {
       const base = prev && !prev.endsWith(' ') ? prev + ' ' : prev;
-      return `${base}${agent.handle} `;
+      return `${base}@${member.name} `;
     });
+    if (inputRef.current) inputRef.current.focus();
   };
 
   const getChatMessages = () => {
-    if (activeChat !== 'main') return messages.filter(msg => msg.chatId === activeChat);
-    // Group: Firestore messages are the source of truth; local entries are
-    // local-only extras (offline sends, error bubbles) merged in by time.
-    const local = messages.filter(msg => msg.chatId === 'main');
-    if (!groupMessages.length) return local;
-    const merged = [...groupMessages, ...local];
+    // Firestore messages are the source of truth; local entries are
+    // local-only extras (offline sends) merged in by time.
+    if (!groupMessages.length) return messages;
+    const merged = [...groupMessages, ...messages];
     merged.sort((a, b) => (a.sortTs || 0) - (b.sortTs || 0));
     return merged;
   };
 
-  const activeAgent = agents.find(a => a.id === activeChat);
-  const typingHere = (typingAgents[activeChat] || []).map(id => agents.find(a => a.id === id)).filter(Boolean);
-
-  const lastMessageFor = (agentId) => {
-    const own = [...messages, ...groupMessages].filter(m => m.senderId === agentId);
-    if (!own.length) return null;
-    own.sort((a, b) => (a.sortTs || 0) - (b.sortTs || 0));
-    return own[own.length - 1].text.replace(/\s+/g, ' ').slice(0, 60);
+  const renderMemberCard = (member) => {
+    const isMe = member.kind === 'person' && clientId != null && member.clientId === clientId;
+    return (
+      <TouchableOpacity key={member.id} style={styles.memberCard} onPress={() => insertMention(member)}>
+        <MemberAvatar name={member.name} size={48} />
+        <View style={{ flex: 1, marginLeft: 12 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <Text style={styles.memberCardName}>{member.name}</Text>
+            {member.kind === 'agent' && (
+              <View style={styles.agentTag}><Text style={styles.agentTagText}>agent</Text></View>
+            )}
+            {isMe && (
+              <View style={styles.youTag}><Text style={styles.youTagText}>you</Text></View>
+            )}
+          </View>
+          <Text style={styles.memberCardRole}>{member.role || (member.kind === 'agent' ? 'Agent' : 'Member')}</Text>
+        </View>
+      </TouchableOpacity>
+    );
   };
 
   const renderDashboardHome = () => (
     <View style={styles.homeWrap}>
       <View style={styles.welcomeCard}>
         <Text style={styles.welcomeTitle}>Welcome, {userName}</Text>
-        <Text style={styles.welcomeText}>Your AI team is in one place. Mention any agent with its handle in this group, or tap a card to chat privately.</Text>
+        <Text style={styles.welcomeText}>Everyone is in one shared chat. Tap a member to mention them.</Text>
       </View>
-      {agents.map(agent => {
-        const preview = lastMessageFor(agent.id);
-        return (
-          <TouchableOpacity key={agent.id} style={styles.agentCard} onPress={() => selectChat(agent.id)}>
-            <AgentAvatar agent={agent} size={48} />
-            <View style={{ flex: 1, marginLeft: 12 }}>
-              <Text style={styles.agentCardName}>{agent.name}</Text>
-              <Text style={styles.agentCardRole}>{agent.role}</Text>
-              <Text style={styles.agentCardPreview} numberOfLines={1}>{preview ? preview : `Say hello — or use ${agent.handle} here`}</Text>
-            </View>
-            <Text style={[styles.handleChip, { color: agent.color }]}>{agent.handle}</Text>
-          </TouchableOpacity>
-        );
-      })}
+      <Text style={styles.membersTitle}>Members</Text>
+      {allMembers.length
+        ? allMembers.map(renderMemberCard)
+        : <Text style={styles.membersEmpty}>No members yet — the roster appears here as people join.</Text>}
     </View>
   );
 
-  const renderTypingFooter = () => {
-    if (!typingHere.length) return null;
-    return (
-      <View>
-        {typingHere.map(agent => (
-          <View key={agent.id} style={styles.botRow}>
-            <AgentAvatar agent={agent} size={30} showDot={false} />
-            <View style={[styles.messageBubble, styles.botMessage, { marginLeft: 8 }]}>
-              <Text style={[styles.messageSender, { color: agent.color }]}>{agent.name}</Text>
-              <TypingDots color={agent.color} />
-            </View>
-          </View>
-        ))}
-      </View>
-    );
-  };
-
   const renderMessage = ({ item }) => {
-    // In the shared group: my own messages (same clientId) go right/green;
-    // other people's user messages go left/white with a coloured name
-    // label; agent messages go left with their avatar, as before.
+    // My own messages (same clientId) go right/green; everyone else's go
+    // left/white with their name in a stable colour. Agent messages also
+    // get an avatar next to the bubble.
     const isMe = item.fromFirestore
       ? (item.clientId != null && clientId != null && item.clientId === clientId)
       : item.senderId === INITIAL_USER.id;
-    const agent = agents.find(a => a.id === item.senderId) || (item.isBot ? { name: item.senderName, color: '#888888', color2: '#aaaaaa', initials: (item.senderName || '?').slice(0, 1).toUpperCase() } : null);
-    const labelColor = !agent && item.senderName ? nameColor(item.senderName) : null;
-    return <MessageItem item={item} isMe={isMe} agent={agent} labelColor={labelColor} />;
+    return (
+      <MessageItem
+        item={item}
+        isMe={isMe}
+        avatarName={item.isBot ? item.senderName : null}
+      />
+    );
   };
 
   return (
@@ -671,27 +431,13 @@ export default function App() {
         <View style={styles.headerAccent} />
       </View>
 
-      {/* Current chat bar */}
+      {/* Chat bar */}
       <View style={styles.chatHeader}>
-        {activeChat === 'main' ? (
-          <>
-            <View style={styles.groupAvatar}><Text style={styles.groupAvatarText}>NT</Text></View>
-            <View style={{ marginLeft: 10 }}>
-              <Text style={styles.chatHeaderText}>Main Dashboard</Text>
-              <Text style={styles.chatHeaderSub}>Group chat · {agents.length} agents{!groupOnline ? ' · offline — local only' : ''}</Text>
-            </View>
-          </>
-        ) : activeAgent ? (
-          <>
-            <AgentAvatar agent={activeAgent} size={38} />
-            <View style={{ marginLeft: 10 }}>
-              <Text style={styles.chatHeaderText}>{activeAgent.name}</Text>
-              <Text style={styles.chatHeaderSub}>
-                {typingHere.length ? 'typing…' : activeAgent.provider && !apiKeys[activeAgent.id] ? 'No API key — add it in Settings' : 'Online'}
-              </Text>
-            </View>
-          </>
-        ) : null}
+        <View style={styles.groupAvatar}><Text style={styles.groupAvatarText}>NT</Text></View>
+        <View style={{ marginLeft: 10 }}>
+          <Text style={styles.chatHeaderText}>Main Dashboard</Text>
+          <Text style={styles.chatHeaderSub}>Group chat · {allMembers.length} members{!groupOnline ? ' · offline — local only' : ''}</Text>
+        </View>
       </View>
 
       <KeyboardAvoidingView style={styles.chatArea} behavior={Platform.OS === 'ios' ? 'padding' : null}>
@@ -701,28 +447,17 @@ export default function App() {
           renderItem={renderMessage}
           keyExtractor={item => item.id}
           contentContainerStyle={styles.messageList}
-          ListHeaderComponent={activeChat === 'main' ? renderDashboardHome : null}
-          ListFooterComponent={renderTypingFooter}
+          ListHeaderComponent={renderDashboardHome}
           onContentSizeChange={() => { if (flatListRef.current) flatListRef.current.scrollToEnd({ animated: true }); }}
         />
 
-        {activeChat === 'main' && (
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipsBar} contentContainerStyle={styles.chipsContent}>
-            {agents.map(agent => (
-              <TouchableOpacity key={agent.id} style={styles.chip} onPress={() => insertMention(agent)}>
-                <View style={[styles.chipDot, { backgroundColor: agent.color }]} />
-                <Text style={styles.chipText}>Ask {agent.handle}</Text>
-              </TouchableOpacity>
-            ))}
-          </ScrollView>
-        )}
-
         <View style={styles.inputContainer}>
           <TextInput
+            ref={inputRef}
             style={styles.textInput}
             value={inputText}
             onChangeText={setInputText}
-            placeholder={activeChat === 'main' ? 'Message Group (use @Name)' : 'Message...'}
+            placeholder="Message Group"
             onSubmitEditing={sendMessage}
           />
           <TouchableOpacity onPress={sendMessage} style={styles.sendButton}>
@@ -742,7 +477,7 @@ export default function App() {
               <Text style={styles.drawerBrand}>{BRAND_NAME}</Text>
               <Text style={styles.drawerBrandSub}>AI Hub · Your AI Team</Text>
               <View style={styles.drawerUserRow}>
-                <View style={styles.userAvatar}><Text style={styles.userAvatarText}>N</Text></View>
+                <View style={styles.userAvatar}><Text style={styles.userAvatarText}>{initialsFor(userName)}</Text></View>
                 <View style={{ marginLeft: 10 }}>
                   <Text style={styles.drawerUserName}>{userName}</Text>
                   <Text style={styles.drawerUserSub}>Team owner</Text>
@@ -751,8 +486,8 @@ export default function App() {
             </View>
             <ScrollView>
               <TouchableOpacity
-                style={[styles.drawerItem, activeChat === 'main' && styles.drawerItemActive]}
-                onPress={() => selectChat('main')}
+                style={[styles.drawerItem, styles.drawerItemActive]}
+                onPress={closeDrawer}
               >
                 <View style={styles.groupAvatar}><Text style={styles.groupAvatarText}>NT</Text></View>
                 <View style={{ marginLeft: 12 }}>
@@ -761,17 +496,22 @@ export default function App() {
                 </View>
               </TouchableOpacity>
 
-              <Text style={styles.sidebarSectionTitle}>Agents</Text>
-              {agents.map(agent => (
+              <Text style={styles.sidebarSectionTitle}>Members</Text>
+              {allMembers.map(member => (
                 <TouchableOpacity
-                  key={agent.id}
-                  style={[styles.drawerItem, activeChat === agent.id && styles.drawerItemActive]}
-                  onPress={() => selectChat(agent.id)}
+                  key={member.id}
+                  style={styles.drawerItem}
+                  onPress={() => { closeDrawer(); insertMention(member); }}
                 >
-                  <AgentAvatar agent={agent} size={42} />
+                  <MemberAvatar name={member.name} size={42} />
                   <View style={{ marginLeft: 12, flex: 1 }}>
-                    <Text style={styles.contactName}>{agent.name}</Text>
-                    <Text style={styles.drawerItemSub}>{agent.handle}{agent.account ? ` · ${agent.account}` : ''}</Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                      <Text style={styles.contactName}>{member.name}</Text>
+                      {member.kind === 'agent' && (
+                        <View style={styles.agentTag}><Text style={styles.agentTagText}>agent</Text></View>
+                      )}
+                    </View>
+                    <Text style={styles.drawerItemSub}>{member.role || (member.kind === 'agent' ? 'Agent' : 'Member')}</Text>
                   </View>
                 </TouchableOpacity>
               ))}
@@ -781,14 +521,14 @@ export default function App() {
                 <Text style={styles.drawerIcon}>⚙</Text>
                 <View style={{ marginLeft: 12 }}>
                   <Text style={styles.contactName}>Settings</Text>
-                  <Text style={styles.drawerItemSub}>API keys for each agent</Text>
+                  <Text style={styles.drawerItemSub}>Your name</Text>
                 </View>
               </TouchableOpacity>
               <TouchableOpacity style={styles.drawerItem} onPress={() => { closeDrawer(); setAddAgentModalVisible(true); }}>
                 <Text style={styles.drawerIcon}>＋</Text>
                 <View style={{ marginLeft: 12 }}>
                   <Text style={styles.contactName}>Add Agent</Text>
-                  <Text style={styles.drawerItemSub}>Add a custom agent</Text>
+                  <Text style={styles.drawerItemSub}>Add an agent for everyone</Text>
                 </View>
               </TouchableOpacity>
             </ScrollView>
@@ -796,70 +536,47 @@ export default function App() {
         </View>
       )}
 
-      {/* Settings — one API key field per agent instance */}
+      {/* Settings — just your name */}
       <Modal visible={isSettingsVisible} animationType="slide" transparent={true}>
         <View style={styles.modalOverlay}>
           <View style={[styles.modalContent, { maxHeight: '88%' }]}>
-            <Text style={styles.modalTitle}>Settings — API Keys</Text>
-            <Text style={styles.settingsNote}>Keys are stored only on this device and are sent directly to each provider. Nothing is hard-coded in the app.</Text>
-            <ScrollView>
-              <View style={styles.keyBlock}>
-                <Text style={styles.keyLabel}>Your name</Text>
-                <Text style={styles.keySubLabel}>Shown as your sender name in the shared group chat</Text>
-                <TextInput
-                  style={styles.keyInput}
-                  placeholder="Your name"
-                  value={settingsDraft.__userName || ''}
-                  onChangeText={t => setSettingsDraft(prev => ({ ...prev, __userName: t }))}
-                  autoCapitalize="words"
-                  autoCorrect={false}
-                />
-              </View>
-              {agents.filter(a => a.provider).map(agent => (
-                <View key={agent.id} style={styles.keyBlock}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                    <AgentAvatar agent={agent} size={30} showDot={false} />
-                    <View style={{ marginLeft: 8 }}>
-                      <Text style={styles.keyLabel}>{agent.name}</Text>
-                      <Text style={styles.keySubLabel}>{agent.account ? agent.account : PROVIDER_LABEL[agent.provider]}</Text>
-                    </View>
-                  </View>
-                  <TextInput
-                    style={styles.keyInput}
-                    placeholder={`Paste ${agent.name} API key`}
-                    value={settingsDraft[agent.id] || ''}
-                    onChangeText={t => setSettingsDraft(prev => ({ ...prev, [agent.id]: t }))}
-                    secureTextEntry
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                  />
-                </View>
-              ))}
-            </ScrollView>
+            <Text style={styles.modalTitle}>Settings</Text>
+            <Text style={styles.settingsNote}>Your name is shown as your sender name in the shared group chat and on the member roster.</Text>
+            <View style={styles.keyBlock}>
+              <Text style={styles.keyLabel}>Your name</Text>
+              <TextInput
+                style={styles.keyInput}
+                placeholder="Your name"
+                value={settingsDraft.__userName || ''}
+                onChangeText={t => setSettingsDraft(prev => ({ ...prev, __userName: t }))}
+                autoCapitalize="words"
+                autoCorrect={false}
+              />
+            </View>
             <View style={styles.modalButtons}>
               <Button title="Cancel" color="gray" onPress={() => setSettingsVisible(false)} />
-              <Button title="Save Keys" onPress={saveSettings} />
+              <Button title="Save" onPress={saveSettings} />
             </View>
           </View>
         </View>
       </Modal>
 
-      {/* Add Agent Modal */}
+      {/* Add Agent Modal — name + optional role, shared with everyone */}
       <Modal visible={isAddAgentModalVisible} animationType="slide" transparent={true}>
         <View style={styles.modalOverlay}>
             <View style={styles.modalContent}>
-                <Text style={styles.modalTitle}>Add New AI Agent</Text>
+                <Text style={styles.modalTitle}>Add Agent</Text>
                 <TextInput
                     style={styles.modalInput}
-                    placeholder="Agent Name (e.g., DataBot)"
-                    value={newAgentName}
-                    onChangeText={setNewAgentName}
+                    placeholder="Agent name (e.g., DataBot)"
+                    value={newMemberName}
+                    onChangeText={setNewMemberName}
                 />
                  <TextInput
                     style={styles.modalInput}
-                    placeholder="API Endpoint URL"
-                    value={newAgentEndpoint}
-                    onChangeText={setNewAgentEndpoint}
+                    placeholder="Role / description (optional)"
+                    value={newMemberRole}
+                    onChangeText={setNewMemberRole}
                 />
                 <View style={styles.modalButtons}>
                     <Button title="Cancel" color="gray" onPress={() => setAddAgentModalVisible(false)} />
@@ -895,8 +612,6 @@ const styles = StyleSheet.create({
   messageBubble: { maxWidth: '82%', paddingHorizontal: 12, paddingVertical: 9, borderRadius: 16, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.12, shadowRadius: 2, elevation: 2 },
   myMessage: { backgroundColor: '#dcf8c6', borderBottomRightRadius: 4 },
   botMessage: { backgroundColor: 'white', borderBottomLeftRadius: 4 },
-  noticeMessage: { backgroundColor: '#fff8e1', borderBottomLeftRadius: 4, borderWidth: 1, borderColor: '#ffe082' },
-  errorMessage: { backgroundColor: '#fdecea', borderBottomLeftRadius: 4, borderWidth: 1, borderColor: '#f5c6c0' },
   messageSender: { fontSize: 12, fontWeight: 'bold', marginBottom: 2 },
   messageText: { fontSize: 15 },
   messageTime: { fontSize: 10, color: 'gray', alignSelf: 'flex-end', marginTop: 5 },
@@ -904,16 +619,15 @@ const styles = StyleSheet.create({
   welcomeCard: { backgroundColor: '#075e54', borderRadius: 14, padding: 16, marginBottom: 12, shadowColor: '#000', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.15, shadowRadius: 3, elevation: 3 },
   welcomeTitle: { color: 'white', fontSize: 18, fontWeight: 'bold', marginBottom: 4 },
   welcomeText: { color: 'rgba(255,255,255,0.85)', fontSize: 13, lineHeight: 18 },
-  agentCard: { backgroundColor: 'white', borderRadius: 14, padding: 12, marginBottom: 10, flexDirection: 'row', alignItems: 'center', shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.1, shadowRadius: 2, elevation: 2 },
-  agentCardName: { fontSize: 16, fontWeight: 'bold' },
-  agentCardRole: { fontSize: 12, color: 'gray', marginTop: 1 },
-  agentCardPreview: { fontSize: 12, color: '#128c7e', marginTop: 3 },
-  handleChip: { fontSize: 12, fontWeight: 'bold' },
-  chipsBar: { backgroundColor: '#f0f0f0', maxHeight: 46 },
-  chipsContent: { paddingHorizontal: 10, paddingVertical: 7, alignItems: 'center' },
-  chip: { flexDirection: 'row', alignItems: 'center', backgroundColor: 'white', borderWidth: 1, borderColor: '#ddd', borderRadius: 16, paddingHorizontal: 12, paddingVertical: 6, marginRight: 8 },
-  chipDot: { width: 8, height: 8, borderRadius: 4, marginRight: 6 },
-  chipText: { fontSize: 13, color: '#333' },
+  membersTitle: { fontSize: 13, fontWeight: 'bold', color: '#555', marginBottom: 8, marginLeft: 2 },
+  membersEmpty: { fontSize: 13, color: 'gray', marginBottom: 10, marginLeft: 2 },
+  memberCard: { backgroundColor: 'white', borderRadius: 14, padding: 12, marginBottom: 10, flexDirection: 'row', alignItems: 'center', shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.1, shadowRadius: 2, elevation: 2 },
+  memberCardName: { fontSize: 16, fontWeight: 'bold' },
+  memberCardRole: { fontSize: 12, color: 'gray', marginTop: 1 },
+  agentTag: { backgroundColor: '#e8f0fe', borderRadius: 8, paddingHorizontal: 7, paddingVertical: 2, marginLeft: 8 },
+  agentTagText: { fontSize: 10, fontWeight: 'bold', color: '#1a73e8' },
+  youTag: { backgroundColor: '#e6f4ea', borderRadius: 8, paddingHorizontal: 7, paddingVertical: 2, marginLeft: 8 },
+  youTagText: { fontSize: 10, fontWeight: 'bold', color: '#137333' },
   inputContainer: { flexDirection: 'row', padding: 10, backgroundColor: '#f0f0f0', alignItems: 'center' },
   textInput: { flex: 1, backgroundColor: 'white', borderRadius: 20, paddingHorizontal: 15, paddingVertical: 10, marginRight: 10 },
   sendButton: { backgroundColor: '#128c7e', borderRadius: 20, paddingHorizontal: 20, paddingVertical: 10 },
@@ -926,7 +640,7 @@ const styles = StyleSheet.create({
   drawerBrandSub: { color: 'rgba(255,255,255,0.75)', fontSize: 11, marginTop: 2 },
   drawerUserRow: { flexDirection: 'row', alignItems: 'center', marginTop: 14 },
   userAvatar: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#128c7e', alignItems: 'center', justifyContent: 'center' },
-  userAvatarText: { color: 'white', fontWeight: 'bold', fontSize: 15 },
+  userAvatarText: { color: 'white', fontWeight: 'bold', fontSize: 13 },
   drawerUserName: { color: 'white', fontSize: 15, fontWeight: 'bold' },
   drawerUserSub: { color: 'rgba(255,255,255,0.7)', fontSize: 11 },
   drawerItem: { paddingHorizontal: 14, paddingVertical: 12, flexDirection: 'row', alignItems: 'center', borderBottomWidth: 1, borderColor: '#f2f2f2' },
@@ -942,7 +656,6 @@ const styles = StyleSheet.create({
   settingsNote: { fontSize: 12, color: 'gray', marginBottom: 12, lineHeight: 16 },
   keyBlock: { marginBottom: 16 },
   keyLabel: { fontSize: 15, fontWeight: 'bold' },
-  keySubLabel: { fontSize: 11, color: 'gray', marginTop: 1 },
   keyInput: { borderWidth: 1, borderColor: '#ccc', borderRadius: 8, marginTop: 8, paddingHorizontal: 10, paddingVertical: 9, fontSize: 14, backgroundColor: '#fafafa' },
   modalInput: { borderBottomWidth: 1, borderColor: '#ccc', marginBottom: 15, paddingVertical: 8, fontSize: 16 },
   modalButtons: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 10 }
