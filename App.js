@@ -402,12 +402,29 @@ export default function App() {
   }, [clientId, userName, identityLoaded]);
 
   const allMembers = (() => {
-    const seen = new Set();
+    const seenIds = new Set();
+    const byNameKind = new Map();
     const merged = [];
     [...members, ...localMembers].forEach(m => {
-      if (seen.has(m.id)) return;
-      seen.add(m.id);
-      merged.push(m);
+      if (seenIds.has(m.id)) return;
+      seenIds.add(m.id);
+      // Display-only merge: the shared roster can hold several entries
+      // with the same name + kind (one person on two devices, repeat test
+      // copies). Show ONE card per (name, kind); the Firestore documents
+      // themselves are untouched.
+      const key = `${m.kind}::${m.name}`;
+      const existing = byNameKind.get(key);
+      if (existing) {
+        // If a folded duplicate is THIS device's own entry, the merged
+        // card keeps the "you" tag.
+        if (m.kind === 'person' && clientId != null && m.clientId === clientId) {
+          existing.clientId = clientId;
+        }
+        return;
+      }
+      const entry = { ...m };
+      byNameKind.set(key, entry);
+      merged.push(entry);
     });
     return merged;
   })();
