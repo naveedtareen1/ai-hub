@@ -4,7 +4,7 @@
     "slug": "ai-hub-naveed",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./icon.png",
+    "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "ios": {
       "supportsTablet": true
@@ -12,15 +12,18 @@
     "android": {
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
-        "foregroundImage": "./android-icon-foreground.png",
-        "backgroundImage": "./android-icon-background.png",
-        "monochromeImage": "./android-icon-monochrome.png"
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
       },
       "package": "com.anonymous.aihubtest"
     },
     "web": {
-      "favicon": "./favicon.png"
+      "favicon": "./assets/favicon.png"
     },
+    "plugins": [
+      "expo-notifications"
+    ],
     "extra": {
       "eas": {
         "projectId": "b55ee65c-9850-4436-8e36-ac73218d0586"

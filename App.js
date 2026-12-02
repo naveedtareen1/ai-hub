@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { View, Text, TextInput, Button, FlatList, StyleSheet, TouchableOpacity, SafeAreaView, KeyboardAvoidingView, Platform, ScrollView, Modal, Alert, Animated, LayoutAnimation, UIManager, Dimensions } from 'react-native';
+import { View, Text, TextInput, Button, FlatList, StyleSheet, TouchableOpacity, SafeAreaView, KeyboardAvoidingView, Platform, ScrollView, Modal, Alert, Animated, LayoutAnimation, UIManager, Dimensions, Switch } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getFirestore, collection, doc, addDoc, setDoc, getDoc, onSnapshot, query, orderBy, limit, serverTimestamp } from 'firebase/firestore';
@@ -39,6 +39,82 @@ try {
 
 const GROUP_COLLECTION = 'group_messages';
 const MEMBERS_COLLECTION = 'members';
+
+// ---------------------------------------------------------------------------
+// Notifications (stage 1: while the app is running, foreground or
+// background-alive). Native copies use expo-notifications for immediate
+// local notifications; web copies use the browser Notification API plus
+// an unread count in the tab title. The module is required lazily and
+// native-only so the web bundle never depends on it, and every call is
+// guarded so a missing native module can never crash the app.
+// ---------------------------------------------------------------------------
+let Notifications = null;
+if (Platform.OS !== 'web') {
+  try {
+    Notifications = require('expo-notifications');
+    Notifications.setNotificationHandler({
+      handleNotification: async () => ({
+        shouldShowBanner: true,
+        shouldShowList: true,
+        shouldPlaySound: false,
+        shouldSetBadge: false,
+      }),
+    });
+  } catch (e) {
+    Notifications = null;
+  }
+}
+
+const BASE_TITLE = 'AI Hub';
+
+function truncateText(text, max = 120) {
+  const s = String(text || '');
+  return s.length > max ? s.slice(0, max - 1) + '…' : s;
+}
+
+// Fire a notification for one incoming group message on this platform.
+// Callers check the user's enabled setting before calling.
+function fireIncomingNotification(senderName, text) {
+  const title = senderName || 'Someone';
+  const body = truncateText(text, 120);
+  if (Platform.OS === 'web') {
+    try {
+      if (typeof window !== 'undefined' && 'Notification' in window && window.Notification.permission === 'granted') {
+        // A shared tag collapses consecutive group notifications into one.
+        new window.Notification(title, { body, tag: 'aihub-group' });
+      }
+    } catch (e) { /* Notification API unavailable — title badge still works */ }
+    return;
+  }
+  if (Notifications) {
+    try {
+      const p = Notifications.scheduleNotificationAsync({
+        content: { title, body },
+        trigger: null, // null trigger = present immediately (local notification)
+      });
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (e) { /* native module unavailable — ignore */ }
+  }
+}
+
+// Ask for notification permission. Only ever called from a user gesture
+// (the settings/bell toggle) or once on first launch — never in a loop.
+async function requestNotificationPermission() {
+  if (Platform.OS === 'web') {
+    try {
+      if (typeof window !== 'undefined' && 'Notification' in window && window.Notification.permission === 'default') {
+        await window.Notification.requestPermission();
+      }
+    } catch (e) { /* ignore */ }
+    return;
+  }
+  if (Notifications) {
+    try {
+      const current = await Notifications.getPermissionsAsync();
+      if (!current.granted) await Notifications.requestPermissionsAsync();
+    } catch (e) { /* ignore */ }
+  }
+}
 
 function makeClientId() {
   return 'dev-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
@@ -160,6 +236,13 @@ export default function App() {
   const clientIdRef = useRef(null);
   const userNameRef = useRef(INITIAL_USER.name);
   const groupOnlineRef = useRef(false);
+  // Notifications state. The refs mirror the state for use inside the
+  // Firestore snapshot callback, which is registered once.
+  const [notificationsEnabled, setNotificationsEnabled] = useState(true);
+  const notificationsEnabledRef = useRef(true);
+  const seenMsgIdsRef = useRef(new Set());
+  const initialSnapshotRef = useRef(false);
+  const unreadRef = useRef(0);
 
   // Load (or create) this device's stable client id and the user's
   // display name for the shared group room.
@@ -178,12 +261,90 @@ export default function App() {
           userNameRef.current = savedName.trim();
           setUserName(savedName.trim());
         }
+        const savedNotif = await AsyncStorage.getItem('aihub_notifications');
+        const notifOn = savedNotif !== '0'; // default ON
+        notificationsEnabledRef.current = notifOn;
+        setNotificationsEnabled(notifOn);
       } catch (e) { /* storage unavailable — defaults stay in place */ }
       setIdentityLoaded(true);
     })();
   }, []);
 
   useEffect(() => { userNameRef.current = userName; }, [userName]);
+
+  // Notification detection for the shared group room. The FIRST snapshot
+  // only seeds the seen-set — history must never notify. Later snapshots
+  // notify only for genuinely new docs from OTHER devices (clientId
+  // different from this device's); my own messages never notify.
+  const handleNewGroupMessages = (docs) => {
+    const seen = seenMsgIdsRef.current;
+    if (!initialSnapshotRef.current) {
+      docs.forEach(d => seen.add(d.id));
+      initialSnapshotRef.current = true;
+      return;
+    }
+    const fresh = [];
+    docs.forEach(d => {
+      if (!seen.has(d.id)) { seen.add(d.id); fresh.push(d); }
+    });
+    if (!fresh.length) return;
+    const incoming = fresh
+      .map(d => d.data() || {})
+      .filter(data => data.clientId !== clientIdRef.current);
+    if (!incoming.length) return;
+    // Web: while the tab is not focused, show the unread count in the
+    // tab title (cleared on focus — see the effect below).
+    if (Platform.OS === 'web' && typeof document !== 'undefined') {
+      const focused = typeof document.hasFocus === 'function' ? document.hasFocus() : !document.hidden;
+      if (!focused) {
+        unreadRef.current += incoming.length;
+        try { document.title = `(${unreadRef.current}) ${BASE_TITLE}`; } catch (e) { /* ignore */ }
+      }
+    }
+    if (!notificationsEnabledRef.current) return;
+    // Snapshot order is newest-first; notify oldest-first, capped so a
+    // burst of messages doesn't spam the notification tray.
+    incoming.slice(0, 3).reverse().forEach(data => {
+      fireIncomingNotification(
+        data.sender || (data.senderType === 'agent' ? 'Agent' : 'Someone'),
+        data.text || ''
+      );
+    });
+  };
+
+  // Web: clear the tab-title unread count when the tab regains focus.
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof document === 'undefined') return;
+    const clearUnread = () => {
+      unreadRef.current = 0;
+      try { document.title = BASE_TITLE; } catch (e) { /* ignore */ }
+    };
+    const onVisibility = () => { if (!document.hidden) clearUnread(); };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', clearUnread);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', clearUnread);
+    };
+  }, []);
+
+  // Native: create the Android notification channel (needed before the
+  // Android 13+ permission prompt can appear) and, on first launch,
+  // ask for permission once when notifications are enabled.
+  useEffect(() => {
+    if (!identityLoaded || Platform.OS === 'web' || !Notifications) return;
+    (async () => {
+      try {
+        if (Platform.OS === 'android' && Notifications.setNotificationChannelAsync) {
+          await Notifications.setNotificationChannelAsync('group-chat', {
+            name: 'Group chat',
+            importance: Notifications.AndroidImportance ? Notifications.AndroidImportance.HIGH : 4,
+          });
+        }
+      } catch (e) { /* ignore */ }
+      if (notificationsEnabledRef.current) requestNotificationPermission();
+    })();
+  }, [identityLoaded]);
 
   // Subscribe to the shared group room. Firestore is the source of truth
   // for the chat; on error we simply stay in local-only mode.
@@ -197,6 +358,7 @@ export default function App() {
         setGroupOnline(true);
         const msgs = snap.docs.map(d => fsDocToMessage(d, clientIdRef.current)).reverse();
         setGroupMessages(msgs);
+        handleNewGroupMessages(snap.docs);
       }, () => {
         groupOnlineRef.current = false;
         setGroupOnline(false);
@@ -325,6 +487,16 @@ export default function App() {
     }
   };
 
+  // Notifications on/off — applies immediately (not part of the name
+  // draft). Turning it ON is a user gesture, so it is the polite moment
+  // to ask the platform for notification permission.
+  const applyNotificationsEnabled = async (value) => {
+    setNotificationsEnabled(value);
+    notificationsEnabledRef.current = value;
+    try { await AsyncStorage.setItem('aihub_notifications', value ? '1' : '0'); } catch (e) { /* ignore */ }
+    if (value) requestNotificationPermission();
+  };
+
   const openSettings = () => {
     setSettingsDraft({ __userName: userName });
     setSettingsVisible(true);
@@ -434,10 +606,13 @@ export default function App() {
       {/* Chat bar */}
       <View style={styles.chatHeader}>
         <View style={styles.groupAvatar}><Text style={styles.groupAvatarText}>NT</Text></View>
-        <View style={{ marginLeft: 10 }}>
+        <View style={{ marginLeft: 10, flex: 1 }}>
           <Text style={styles.chatHeaderText}>Main Dashboard</Text>
           <Text style={styles.chatHeaderSub}>Group chat · {allMembers.length} members{!groupOnline ? ' · offline — local only' : ''}</Text>
         </View>
+        <TouchableOpacity onPress={() => applyNotificationsEnabled(!notificationsEnabled)} style={styles.bellButton}>
+          <Text style={styles.bellButtonText}>{notificationsEnabled ? '🔔' : '🔕'}</Text>
+        </TouchableOpacity>
       </View>
 
       <KeyboardAvoidingView style={styles.chatArea} behavior={Platform.OS === 'ios' ? 'padding' : null}>
@@ -521,7 +696,7 @@ export default function App() {
                 <Text style={styles.drawerIcon}>⚙</Text>
                 <View style={{ marginLeft: 12 }}>
                   <Text style={styles.contactName}>Settings</Text>
-                  <Text style={styles.drawerItemSub}>Your name</Text>
+                  <Text style={styles.drawerItemSub}>Name & notifications</Text>
                 </View>
               </TouchableOpacity>
               <TouchableOpacity style={styles.drawerItem} onPress={() => { closeDrawer(); setAddAgentModalVisible(true); }}>
@@ -552,6 +727,15 @@ export default function App() {
                 autoCapitalize="words"
                 autoCorrect={false}
               />
+            </View>
+            <View style={styles.keyBlock}>
+              <View style={styles.notifRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.keyLabel}>Notifications</Text>
+                  <Text style={styles.notifHint}>Get notified when a new message arrives in the group chat.</Text>
+                </View>
+                <Switch value={notificationsEnabled} onValueChange={applyNotificationsEnabled} />
+              </View>
             </View>
             <View style={styles.modalButtons}>
               <Button title="Cancel" color="gray" onPress={() => setSettingsVisible(false)} />
@@ -657,6 +841,10 @@ const styles = StyleSheet.create({
   keyBlock: { marginBottom: 16 },
   keyLabel: { fontSize: 15, fontWeight: 'bold' },
   keyInput: { borderWidth: 1, borderColor: '#ccc', borderRadius: 8, marginTop: 8, paddingHorizontal: 10, paddingVertical: 9, fontSize: 14, backgroundColor: '#fafafa' },
+  bellButton: { paddingVertical: 6, paddingHorizontal: 8, borderRadius: 8, backgroundColor: '#e9edef' },
+  bellButtonText: { fontSize: 17 },
+  notifRow: { flexDirection: 'row', alignItems: 'center' },
+  notifHint: { fontSize: 12, color: 'gray', marginTop: 3, lineHeight: 16, paddingRight: 10 },
   modalInput: { borderBottomWidth: 1, borderColor: '#ccc', marginBottom: 15, paddingVertical: 8, fontSize: 16 },
   modalButtons: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 10 }
 });
