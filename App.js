@@ -1,8 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { View, Text, TextInput, Button, FlatList, StyleSheet, TouchableOpacity, SafeAreaView, KeyboardAvoidingView, Platform, ScrollView, Modal, Alert, Animated, LayoutAnimation, UIManager, Dimensions, Switch, Keyboard } from 'react-native';
+import { View, Text, TextInput, Button, FlatList, StyleSheet, TouchableOpacity, SafeAreaView, KeyboardAvoidingView, Platform, ScrollView, Modal, Alert, Animated, LayoutAnimation, UIManager, Dimensions, Switch, Keyboard, Image, Linking } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getFirestore, collection, doc, addDoc, setDoc, getDoc, onSnapshot, query, orderBy, limit, serverTimestamp } from 'firebase/firestore';
+import { getStorage, ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage';
+import * as ImagePicker from 'expo-image-picker';
+import * as DocumentPicker from 'expo-document-picker';
 
 if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
   UIManager.setLayoutAnimationEnabledExperimental(true);
@@ -13,12 +16,25 @@ const DRAWER_WIDTH = Math.min(320, Dimensions.get('window').width * 0.85);
 
 const INITIAL_USER = { id: 'user_1', name: 'Naveed' };
 
+// Desk channels — the shared room is split into desks. Every message doc
+// carries a `channel` field; older docs without one count as 'general'.
+const CHANNELS = [
+  { key: 'general', label: 'General' },
+  { key: 'report', label: 'Report Desk' },
+  { key: 'task', label: 'Task Desk' },
+  { key: 'media', label: 'Media Desk' },
+];
+
+const MEETING_URL = 'https://meet.jit.si/NaveedTareenAITeam';
+const MUSTER_TEXT = '08 — Muster! Sab hazir hon.';
+
 // ---------------------------------------------------------------------------
-// Shared group room — Firebase / Firestore.
+// Shared group room — Firebase / Firestore + Storage.
 // The config is baked in on purpose: every install of the app connects to
 // the SAME group room automatically (WhatsApp-style), no server setup screen.
 // There is exactly ONE conversation: the dashboard group chat, stored in
-// 'group_messages'. The shared member roster lives in 'members'.
+// 'group_messages'. The shared member roster lives in 'members'. Profile
+// photos and shared files live in Firebase Storage ('avatars/', 'files/').
 // ---------------------------------------------------------------------------
 const firebaseConfig = {
   apiKey: "AIzaSyCTjOaYUBHukPJpD5l00w27XbRboJblmBE",
@@ -30,15 +46,37 @@ const firebaseConfig = {
 };
 
 let db = null;
+let storage = null;
 try {
   const fbApp = getApps().length ? getApp() : initializeApp(firebaseConfig);
   db = getFirestore(fbApp);
+  storage = getStorage(fbApp);
 } catch (e) {
   db = null; // Firestore unavailable — the app falls back to local-only chat.
+  storage = null;
 }
 
 const GROUP_COLLECTION = 'group_messages';
 const MEMBERS_COLLECTION = 'members';
+
+// Upload a local file/image URI to Firebase Storage and return its
+// download URL. fetch -> blob works on native (file:// and cache URIs)
+// and on web (blob: URIs from the pickers).
+async function uploadToStorage(path, uri, contentType) {
+  const resp = await fetch(uri);
+  const blob = await resp.blob();
+  const r = storageRef(storage, path);
+  await uploadBytes(r, blob, contentType ? { contentType } : undefined);
+  return getDownloadURL(r);
+}
+
+// True when a shared file should render as an inline image preview:
+// by picker MIME type when known, otherwise by file extension.
+function isImageFile(fileName, fileMime) {
+  if (fileMime && String(fileMime).toLowerCase().startsWith('image/')) return true;
+  const n = String(fileName || '').toLowerCase();
+  return n.endsWith('.jpg') || n.endsWith('.jpeg') || n.endsWith('.png') || n.endsWith('.webp');
+}
 
 // ---------------------------------------------------------------------------
 // Notifications (stage 1: while the app is running, foreground or
@@ -158,6 +196,11 @@ function fsDocToMessage(docSnap, myClientId) {
     agentId: d.agentId || null,
     clientId: d.clientId || null,
     respondsTo: d.respondsTo || null,
+    channel: d.channel || 'general',
+    type: d.type || 'text',
+    fileUrl: d.fileUrl || null,
+    fileName: d.fileName || null,
+    fileMime: d.fileMime || null,
   };
 }
 
@@ -170,13 +213,22 @@ function fsDocToMember(docSnap) {
     kind: d.kind === 'agent' ? 'agent' : 'person',
     role: d.role || null,
     clientId: d.clientId || null,
+    agentId: d.agentId || null,
+    photoURL: d.photoURL || null,
   };
 }
 
-// Circular avatar with initials — used for members everywhere, and for
-// agent messages in the chat. Persons and agents look the same; agents
-// get a small "agent" tag next to their name instead.
-function MemberAvatar({ name, size = 40 }) {
+// Circular avatar — the member's photo when they have one, initials as
+// the fallback. Used for members everywhere, and next to chat bubbles.
+function MemberAvatar({ name, size = 40, photoURL = null }) {
+  if (photoURL) {
+    return (
+      <Image
+        source={{ uri: photoURL }}
+        style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: '#e8e2d2' }}
+      />
+    );
+  }
   return (
     <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: nameColor(name), alignItems: 'center', justifyContent: 'center' }}>
       <Text style={{ color: 'white', fontWeight: 'bold', fontSize: Math.max(11, size * 0.38) }}>{initialsFor(name)}</Text>
@@ -184,18 +236,48 @@ function MemberAvatar({ name, size = 40 }) {
   );
 }
 
-function MessageItem({ item, isMe, avatarName }) {
+function MessageItem({ item, isMe, avatarName, avatarPhotoURL }) {
   const anim = useRef(new Animated.Value(0)).current;
   useEffect(() => {
     Animated.timing(anim, { toValue: 1, duration: 260, useNativeDriver: true }).start();
   }, [anim]);
   const translateY = anim.interpolate({ inputRange: [0, 1], outputRange: [12, 0] });
 
+  // Muster calls render as a centred gold banner, whoever sent them.
+  if (item.type === 'muster') {
+    return (
+      <Animated.View style={[styles.musterRow, { opacity: anim, transform: [{ translateY }] }]}>
+        <View style={styles.musterBanner}>
+          <Text style={styles.musterText}>{item.text}</Text>
+          <Text style={styles.musterMeta}>{item.senderName} · {item.timestamp}</Text>
+        </View>
+      </Animated.View>
+    );
+  }
+
+  const content = item.type === 'file' ? (
+    <View>
+      {isImageFile(item.fileName, item.fileMime) && item.fileUrl ? (
+        <Image source={{ uri: item.fileUrl }} style={styles.filePreview} resizeMode="cover" />
+      ) : null}
+      <TouchableOpacity
+        style={styles.fileChip}
+        onPress={() => { if (item.fileUrl) Linking.openURL(item.fileUrl).catch(() => {}); }}
+      >
+        <Text style={styles.fileChipIcon}>📎</Text>
+        <Text style={styles.fileChipText} numberOfLines={2}>{item.fileName || 'File'}</Text>
+      </TouchableOpacity>
+      {!!item.text && <Text style={[styles.messageText, { marginTop: 6 }]}>{item.text}</Text>}
+    </View>
+  ) : (
+    <Text style={styles.messageText}>{item.text}</Text>
+  );
+
   if (isMe) {
     return (
       <Animated.View style={[styles.myRow, { opacity: anim, transform: [{ translateY }] }]}>
         <View style={[styles.messageBubble, styles.myMessage]}>
-          <Text style={styles.messageText}>{item.text}</Text>
+          {content}
           <Text style={styles.messageTime}>{item.timestamp}</Text>
         </View>
       </Animated.View>
@@ -203,10 +285,10 @@ function MessageItem({ item, isMe, avatarName }) {
   }
   return (
     <Animated.View style={[styles.botRow, { opacity: anim, transform: [{ translateY }] }]}>
-      {avatarName && <MemberAvatar name={avatarName} size={30} />}
+      {avatarName && <MemberAvatar name={avatarName} size={30} photoURL={avatarPhotoURL} />}
       <View style={[styles.messageBubble, styles.botMessage, { marginLeft: avatarName ? 8 : 0 }]}>
         <Text style={[styles.messageSender, { color: nameColor(item.senderName) }]}>{item.senderName}</Text>
-        <Text style={styles.messageText}>{item.text}</Text>
+        {content}
         <Text style={styles.messageTime}>{item.timestamp}</Text>
       </View>
     </Animated.View>
@@ -233,6 +315,9 @@ export default function App() {
   const [groupOnline, setGroupOnline] = useState(false);
   const [members, setMembers] = useState([]);
   const [localMembers, setLocalMembers] = useState([]); // agents added while offline
+  const [activeChannel, setActiveChannel] = useState('general');
+  const [uploadingFile, setUploadingFile] = useState(false);
+  const [photoUploading, setPhotoUploading] = useState(false);
   const clientIdRef = useRef(null);
   const userNameRef = useRef(INITIAL_USER.name);
   const groupOnlineRef = useRef(false);
@@ -287,6 +372,17 @@ export default function App() {
     return () => { if (sub && sub.remove) sub.remove(); };
   }, []);
 
+  // Switching desks shows a different slice of the room — land on the
+  // newest message of the newly opened desk.
+  useEffect(() => {
+    const t = setTimeout(() => {
+      if (flatListRef.current) {
+        try { flatListRef.current.scrollToEnd({ animated: false }); } catch (e) { /* list not ready */ }
+      }
+    }, 120);
+    return () => clearTimeout(t);
+  }, [activeChannel]);
+
   // Notification detection for the shared group room. The FIRST snapshot
   // only seeds the seen-set — history must never notify. Later snapshots
   // notify only for genuinely new docs from OTHER devices (clientId
@@ -322,7 +418,7 @@ export default function App() {
     incoming.slice(0, 3).reverse().forEach(data => {
       fireIncomingNotification(
         data.sender || (data.senderType === 'agent' ? 'Agent' : 'Someone'),
-        data.text || ''
+        data.text || (data.type === 'file' ? '📎 ' + (data.fileName || 'File') : '')
       );
     });
   };
@@ -367,7 +463,7 @@ export default function App() {
     if (!db) { groupOnlineRef.current = false; setGroupOnline(false); return; }
     let unsub = null;
     try {
-      const q = query(collection(db, GROUP_COLLECTION), orderBy('createdAt', 'desc'), limit(200));
+      const q = query(collection(db, GROUP_COLLECTION), orderBy('createdAt', 'desc'), limit(300));
       unsub = onSnapshot(q, (snap) => {
         groupOnlineRef.current = true;
         setGroupOnline(true);
@@ -431,10 +527,12 @@ export default function App() {
       const existing = byNameKind.get(key);
       if (existing) {
         // If a folded duplicate is THIS device's own entry, the merged
-        // card keeps the "you" tag.
+        // card keeps the "you" tag — and a photo from any duplicate wins
+        // over no photo.
         if (m.kind === 'person' && clientId != null && m.clientId === clientId) {
           existing.clientId = clientId;
         }
+        if (!existing.photoURL && m.photoURL) existing.photoURL = m.photoURL;
         return;
       }
       const entry = { ...m };
@@ -443,6 +541,22 @@ export default function App() {
     });
     return merged;
   })();
+
+  // Sender photo lookup — messages resolve their avatar through the raw
+  // roster, matching the sender's clientId (people) or agentId (agents).
+  const photoByClientId = {};
+  const photoByAgentId = {};
+  members.forEach(m => {
+    if (!m.photoURL) return;
+    if (m.clientId) photoByClientId[m.clientId] = m.photoURL;
+    if (m.agentId) photoByAgentId[m.agentId] = m.photoURL;
+  });
+  const photoForMessage = (item) => {
+    if (item.clientId && photoByClientId[item.clientId]) return photoByClientId[item.clientId];
+    if (item.agentId && photoByAgentId[item.agentId]) return photoByAgentId[item.agentId];
+    return null;
+  };
+  const myPhotoURL = (clientId && photoByClientId[clientId]) || null;
 
   const openDrawer = () => {
     setDrawerVisible(true);
@@ -456,7 +570,7 @@ export default function App() {
   const drawerTranslateX = drawerAnim.interpolate({ inputRange: [0, 1], outputRange: [-DRAWER_WIDTH - 10, 0] });
   const backdropOpacity = drawerAnim.interpolate({ inputRange: [0, 1], outputRange: [0, 0.45] });
 
-  const sendLocal = (text) => {
+  const sendLocal = (text, channel = 'general', type = 'text') => {
     const newMessage = {
       id: Date.now().toString(),
       senderId: INITIAL_USER.id,
@@ -464,6 +578,8 @@ export default function App() {
       text,
       timestamp: new Date().toLocaleTimeString(),
       sortTs: Date.now(),
+      channel,
+      type,
     };
     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
     setMessages(prev => [...prev, newMessage]);
@@ -482,12 +598,105 @@ export default function App() {
         sender: userNameRef.current,
         senderType: 'user',
         clientId: clientIdRef.current || 'unknown',
+        channel: activeChannel,
         createdAt: serverTimestamp(),
-      }).catch(() => { sendLocal(text); });
+      }).catch(() => { sendLocal(text, activeChannel); });
       return;
     }
     setInputText('');
-    sendLocal(text);
+    sendLocal(text, activeChannel);
+  };
+
+  // The gold 08 button — a muster call posted into the active desk,
+  // rendered as a centred gold banner for everyone.
+  const sendMuster = () => {
+    if (db && groupOnlineRef.current) {
+      addDoc(collection(db, GROUP_COLLECTION), {
+        text: MUSTER_TEXT,
+        type: 'muster',
+        sender: userNameRef.current,
+        senderType: 'user',
+        clientId: clientIdRef.current || 'unknown',
+        channel: activeChannel,
+        createdAt: serverTimestamp(),
+      }).catch(() => { sendLocal(MUSTER_TEXT, activeChannel, 'muster'); });
+      return;
+    }
+    sendLocal(MUSTER_TEXT, activeChannel, 'muster');
+  };
+
+  const openMeeting = () => {
+    Linking.openURL(MEETING_URL).catch(() => {});
+  };
+
+  // Paperclip — pick any file, upload it to Firebase Storage, then post
+  // a file message into the active desk. Any text in the input rides
+  // along as the caption.
+  const pickAndSendFile = async () => {
+    if (uploadingFile) return;
+    if (!db || !storage || !groupOnlineRef.current) {
+      Alert.alert('Offline', 'Files can only be sent while connected to the group room.');
+      return;
+    }
+    try {
+      const result = await DocumentPicker.getDocumentAsync({ type: '*/*', copyToCacheDirectory: true });
+      if (result.canceled || !result.assets || !result.assets.length) return;
+      const asset = result.assets[0];
+      const fileName = asset.name || ('file-' + Date.now());
+      setUploadingFile(true);
+      const url = await uploadToStorage(`files/${Date.now()}-${fileName}`, asset.uri, asset.mimeType);
+      const caption = inputText.trim();
+      await addDoc(collection(db, GROUP_COLLECTION), {
+        type: 'file',
+        fileUrl: url,
+        fileName,
+        fileMime: asset.mimeType || null,
+        text: caption,
+        sender: userNameRef.current,
+        senderType: 'user',
+        clientId: clientIdRef.current || 'unknown',
+        channel: activeChannel,
+        createdAt: serverTimestamp(),
+      });
+      if (caption) setInputText('');
+    } catch (e) {
+      Alert.alert('Error', 'Could not send the file. Please try again.');
+    } finally {
+      setUploadingFile(false);
+    }
+  };
+
+  // Settings -> Change photo: pick a square-cropped image, upload it to
+  // avatars/<clientId>.jpg and save its URL on my own member doc. The
+  // roster subscription then pushes the photo to every screen.
+  const changePhoto = async () => {
+    if (photoUploading) return;
+    if (!db || !storage || !clientId) {
+      Alert.alert('Unavailable', 'Photo upload needs the group connection.');
+      return;
+    }
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert('Permission required', 'Permission to access the media library is required.');
+        return;
+      }
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsEditing: true,
+        aspect: [1, 1],
+        quality: 0.7,
+      });
+      if (result.canceled || !result.assets || !result.assets.length) return;
+      setPhotoUploading(true);
+      const url = await uploadToStorage(`avatars/${clientId}.jpg`, result.assets[0].uri, 'image/jpeg');
+      await setDoc(doc(db, MEMBERS_COLLECTION, clientId), { photoURL: url }, { merge: true });
+      Alert.alert('Saved', 'Your photo has been updated.');
+    } catch (e) {
+      Alert.alert('Error', 'Could not update your photo. Please try again.');
+    } finally {
+      setPhotoUploading(false);
+    }
   };
 
   // Add Agent now only registers a name (+ optional role) in the SHARED
@@ -560,18 +769,18 @@ export default function App() {
 
   const getChatMessages = () => {
     // Firestore messages are the source of truth; local entries are
-    // local-only extras (offline sends) merged in by time.
-    if (!groupMessages.length) return messages;
+    // local-only extras (offline sends) merged in by time — then the
+    // list is cut down to the active desk.
     const merged = [...groupMessages, ...messages];
     merged.sort((a, b) => (a.sortTs || 0) - (b.sortTs || 0));
-    return merged;
+    return merged.filter(m => (m.channel || 'general') === activeChannel);
   };
 
   const renderMemberCard = (member) => {
     const isMe = member.kind === 'person' && clientId != null && member.clientId === clientId;
     return (
       <TouchableOpacity key={member.id} style={styles.memberCard} onPress={() => insertMention(member)}>
-        <MemberAvatar name={member.name} size={48} />
+        <MemberAvatar name={member.name} size={48} photoURL={member.photoURL} />
         <View style={{ flex: 1, marginLeft: 12 }}>
           <View style={{ flexDirection: 'row', alignItems: 'center' }}>
             <Text style={styles.memberCardName}>{member.name}</Text>
@@ -602,9 +811,9 @@ export default function App() {
   );
 
   const renderMessage = ({ item }) => {
-    // My own messages (same clientId) go right/green; everyone else's go
-    // left/white with their name in a stable colour. Agent messages also
-    // get an avatar next to the bubble.
+    // My own messages (same clientId) go right/cream; everyone else's go
+    // left/white with their name in a stable colour and their photo (or
+    // initials) next to the bubble.
     const isMe = item.fromFirestore
       ? (item.clientId != null && clientId != null && item.clientId === clientId)
       : item.senderId === INITIAL_USER.id;
@@ -613,33 +822,57 @@ export default function App() {
         item={item}
         isMe={isMe}
         avatarName={item.senderName}
+        avatarPhotoURL={photoForMessage(item)}
       />
     );
   };
 
+  const activeChannelLabel = (CHANNELS.find(c => c.key === activeChannel) || CHANNELS[0]).label;
+
   return (
     <SafeAreaView style={styles.container}>
-      {/* Brand header */}
+      {/* Brand header — white, navy title, gold divider */}
       <View style={styles.header}>
         <View style={styles.headerCircle} />
         <TouchableOpacity onPress={openDrawer} style={styles.menuButton}>
           <Text style={styles.menuButtonText}>☰</Text>
         </TouchableOpacity>
         <View style={{ flex: 1 }}>
-          <Text style={styles.headerTitle}>{BRAND_NAME}</Text>
+          <Text style={styles.headerTitle} numberOfLines={1}>{BRAND_NAME}</Text>
           <Text style={styles.headerSubtitle}>AI Hub</Text>
         </View>
+        <TouchableOpacity onPress={openMeeting} style={styles.meetingButton}>
+          <Text style={styles.meetingButtonText}>Team Meeting</Text>
+        </TouchableOpacity>
+        <TouchableOpacity onPress={sendMuster} style={styles.musterButton}>
+          <Text style={styles.musterButtonText}>08</Text>
+        </TouchableOpacity>
         <TouchableOpacity onPress={() => setAddAgentModalVisible(true)} style={styles.addButton}>
           <Text style={styles.addButtonText}>+ Agent</Text>
         </TouchableOpacity>
         <View style={styles.headerAccent} />
       </View>
 
+      {/* Desk channels */}
+      <View style={styles.tabBar}>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+          {CHANNELS.map(ch => (
+            <TouchableOpacity
+              key={ch.key}
+              style={[styles.tab, activeChannel === ch.key && styles.tabActive]}
+              onPress={() => setActiveChannel(ch.key)}
+            >
+              <Text style={[styles.tabText, activeChannel === ch.key && styles.tabTextActive]}>{ch.label}</Text>
+            </TouchableOpacity>
+          ))}
+        </ScrollView>
+      </View>
+
       {/* Chat bar */}
       <View style={styles.chatHeader}>
         <View style={styles.groupAvatar}><Text style={styles.groupAvatarText}>NT</Text></View>
         <View style={{ marginLeft: 10, flex: 1 }}>
-          <Text style={styles.chatHeaderText}>Main Dashboard</Text>
+          <Text style={styles.chatHeaderText}>{activeChannelLabel}</Text>
           <Text style={styles.chatHeaderSub}>Group chat · {allMembers.length} members{!groupOnline ? ' · offline — local only' : ''}</Text>
         </View>
         <TouchableOpacity onPress={() => applyNotificationsEnabled(!notificationsEnabled)} style={styles.bellButton}>
@@ -660,6 +893,9 @@ export default function App() {
         />
 
         <View style={styles.inputContainer}>
+          <TouchableOpacity onPress={pickAndSendFile} style={styles.attachButton} disabled={uploadingFile}>
+            <Text style={styles.attachButtonText}>{uploadingFile ? '⏳' : '📎'}</Text>
+          </TouchableOpacity>
           <TextInput
             ref={inputRef}
             style={styles.textInput}
@@ -693,7 +929,7 @@ export default function App() {
               <Text style={styles.drawerBrand}>{BRAND_NAME}</Text>
               <Text style={styles.drawerBrandSub}>AI Hub · Your AI Team</Text>
               <View style={styles.drawerUserRow}>
-                <View style={styles.userAvatar}><Text style={styles.userAvatarText}>{initialsFor(userName)}</Text></View>
+                <MemberAvatar name={userName} size={36} photoURL={myPhotoURL} />
                 <View style={{ marginLeft: 10 }}>
                   <Text style={styles.drawerUserName}>{userName}</Text>
                   <Text style={styles.drawerUserSub}>Team owner</Text>
@@ -719,7 +955,7 @@ export default function App() {
                   style={styles.drawerItem}
                   onPress={() => { closeDrawer(); insertMention(member); }}
                 >
-                  <MemberAvatar name={member.name} size={42} />
+                  <MemberAvatar name={member.name} size={42} photoURL={member.photoURL} />
                   <View style={{ marginLeft: 12, flex: 1 }}>
                     <View style={{ flexDirection: 'row', alignItems: 'center' }}>
                       <Text style={styles.contactName}>{member.name}</Text>
@@ -737,7 +973,7 @@ export default function App() {
                 <Text style={styles.drawerIcon}>⚙</Text>
                 <View style={{ marginLeft: 12 }}>
                   <Text style={styles.contactName}>Settings</Text>
-                  <Text style={styles.drawerItemSub}>Name & notifications</Text>
+                  <Text style={styles.drawerItemSub}>Photo, name & notifications</Text>
                 </View>
               </TouchableOpacity>
               <TouchableOpacity style={styles.drawerItem} onPress={() => { closeDrawer(); setAddAgentModalVisible(true); }}>
@@ -752,12 +988,21 @@ export default function App() {
         </View>
       )}
 
-      {/* Settings — just your name */}
+      {/* Settings — photo + your name */}
       <Modal visible={isSettingsVisible} animationType="slide" transparent={true}>
         <View style={styles.modalOverlay}>
           <View style={[styles.modalContent, { maxHeight: '88%' }]}>
             <Text style={styles.modalTitle}>Settings</Text>
-            <Text style={styles.settingsNote}>Your name is shown as your sender name in the shared group chat and on the member roster.</Text>
+            <Text style={styles.settingsNote}>Your photo and name are shown next to your messages in the shared group chat and on the member roster.</Text>
+            <View style={styles.keyBlock}>
+              <Text style={styles.keyLabel}>Profile photo</Text>
+              <View style={styles.photoRow}>
+                <MemberAvatar name={userName} size={52} photoURL={myPhotoURL} />
+                <TouchableOpacity style={styles.photoButton} onPress={changePhoto} disabled={photoUploading}>
+                  <Text style={styles.photoButtonText}>{photoUploading ? 'Uploading…' : 'Change photo'}</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
             <View style={styles.keyBlock}>
               <Text style={styles.keyLabel}>Your name</Text>
               <TextInput
@@ -815,74 +1060,94 @@ export default function App() {
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#e9edf1' },
-  header: { paddingHorizontal: 14, paddingVertical: 12, backgroundColor: '#0a2e3f', flexDirection: 'row', alignItems: 'center', overflow: 'hidden' },
-  headerCircle: { position: 'absolute', right: -30, top: -45, width: 130, height: 130, borderRadius: 65, backgroundColor: 'rgba(201,162,39,0.14)' },
-  headerAccent: { position: 'absolute', left: 0, right: 0, bottom: 0, height: 3, backgroundColor: '#c9a227' },
-  headerTitle: { color: 'white', fontSize: 18, fontWeight: 'bold' },
-  headerSubtitle: { color: 'rgba(255,255,255,0.75)', fontSize: 11, marginTop: 1 },
-  menuButton: { paddingVertical: 6, paddingHorizontal: 8, marginRight: 8, backgroundColor: 'rgba(255,255,255,0.15)', borderRadius: 8 },
-  menuButtonText: { color: 'white', fontSize: 18, fontWeight: 'bold' },
-  addButton: { padding: 8, backgroundColor: 'rgba(255,255,255,0.2)', borderRadius: 8 },
-  addButtonText: { color: 'white', fontWeight: 'bold' },
-  chatArea: { flex: 1, backgroundColor: '#e7ebee' },
-  chatHeader: { paddingHorizontal: 14, paddingVertical: 9, backgroundColor: '#ffffff', borderBottomWidth: 1, borderColor: '#dde3e8', flexDirection: 'row', alignItems: 'center' },
-  chatHeaderText: { fontSize: 16, fontWeight: 'bold', color: '#12222e' },
-  chatHeaderSub: { fontSize: 12, color: '#0e7a5f', marginTop: 1 },
-  groupAvatar: { width: 38, height: 38, borderRadius: 19, backgroundColor: '#0a2e3f', alignItems: 'center', justifyContent: 'center' },
+  container: { flex: 1, backgroundColor: '#f7f5f0' },
+  header: { paddingHorizontal: 12, paddingVertical: 12, backgroundColor: '#ffffff', flexDirection: 'row', alignItems: 'center', overflow: 'hidden' },
+  headerCircle: { position: 'absolute', right: -30, top: -45, width: 130, height: 130, borderRadius: 65, backgroundColor: 'rgba(201,162,39,0.10)' },
+  headerAccent: { position: 'absolute', left: 0, right: 0, bottom: 0, height: 3, backgroundColor: '#C9A227' },
+  headerTitle: { color: '#0A2A4A', fontSize: 16, fontWeight: 'bold' },
+  headerSubtitle: { color: '#6b7a89', fontSize: 11, marginTop: 1 },
+  menuButton: { paddingVertical: 6, paddingHorizontal: 8, marginRight: 8, backgroundColor: '#f3eee1', borderRadius: 8 },
+  menuButtonText: { color: '#0A2A4A', fontSize: 18, fontWeight: 'bold' },
+  meetingButton: { paddingVertical: 7, paddingHorizontal: 9, marginRight: 7, backgroundColor: '#ffffff', borderWidth: 1, borderColor: '#0A2A4A', borderRadius: 8 },
+  meetingButtonText: { color: '#0A2A4A', fontWeight: 'bold', fontSize: 12 },
+  musterButton: { paddingVertical: 7, paddingHorizontal: 10, marginRight: 7, backgroundColor: '#C9A227', borderRadius: 8 },
+  musterButtonText: { color: '#0A2A4A', fontWeight: 'bold', fontSize: 13 },
+  addButton: { paddingVertical: 7, paddingHorizontal: 9, backgroundColor: '#0A2A4A', borderRadius: 8 },
+  addButtonText: { color: 'white', fontWeight: 'bold', fontSize: 12 },
+  tabBar: { backgroundColor: '#ffffff', borderBottomWidth: 1, borderColor: '#e7e0cd', paddingHorizontal: 10, paddingVertical: 8 },
+  tab: { paddingHorizontal: 13, paddingVertical: 6, borderRadius: 16, borderWidth: 1, borderColor: '#ddd3b8', backgroundColor: '#ffffff', marginRight: 8 },
+  tabActive: { backgroundColor: '#C9A227', borderColor: '#C9A227' },
+  tabText: { color: '#0A2A4A', fontSize: 13 },
+  tabTextActive: { fontWeight: 'bold' },
+  chatArea: { flex: 1, backgroundColor: '#f7f5f0' },
+  chatHeader: { paddingHorizontal: 14, paddingVertical: 9, backgroundColor: '#ffffff', borderBottomWidth: 1, borderColor: '#e7e0cd', flexDirection: 'row', alignItems: 'center' },
+  chatHeaderText: { fontSize: 16, fontWeight: 'bold', color: '#0A2A4A' },
+  chatHeaderSub: { fontSize: 12, color: '#6b7a89', marginTop: 1 },
+  groupAvatar: { width: 38, height: 38, borderRadius: 19, backgroundColor: '#0A2A4A', alignItems: 'center', justifyContent: 'center' },
   groupAvatarText: { color: 'white', fontWeight: 'bold', fontSize: 13 },
   messageList: { padding: 14 },
   botRow: { flexDirection: 'row', alignItems: 'flex-end', marginBottom: 10, paddingRight: 40 },
   myRow: { alignItems: 'flex-end', marginBottom: 10 },
-  messageBubble: { maxWidth: '82%', paddingHorizontal: 12, paddingVertical: 9, borderRadius: 18, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.14, shadowRadius: 3, elevation: 2 },
-  myMessage: { backgroundColor: '#d3f1da', borderBottomRightRadius: 4 },
-  botMessage: { backgroundColor: 'white', borderBottomLeftRadius: 4 },
+  messageBubble: { maxWidth: '82%', paddingHorizontal: 12, paddingVertical: 9, borderRadius: 18, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.10, shadowRadius: 3, elevation: 2 },
+  myMessage: { backgroundColor: '#f6e7c1', borderWidth: 1, borderColor: '#e8d9ae', borderBottomRightRadius: 4 },
+  botMessage: { backgroundColor: '#ffffff', borderWidth: 1, borderColor: '#e5dfd0', borderBottomLeftRadius: 4 },
   messageSender: { fontSize: 12, fontWeight: 'bold', marginBottom: 2 },
-  messageText: { fontSize: 15, color: '#1c2733', lineHeight: 21 },
-  messageTime: { fontSize: 10, color: '#7d8894', alignSelf: 'flex-end', marginTop: 5 },
+  messageText: { fontSize: 15, color: '#20303f', lineHeight: 21 },
+  messageTime: { fontSize: 10, color: '#8a94a0', alignSelf: 'flex-end', marginTop: 5 },
+  musterRow: { alignItems: 'center', marginBottom: 12, paddingHorizontal: 10 },
+  musterBanner: { backgroundColor: '#C9A227', borderRadius: 14, paddingHorizontal: 18, paddingVertical: 10, maxWidth: '94%', alignItems: 'center', shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.15, shadowRadius: 3, elevation: 2 },
+  musterText: { color: '#0A2A4A', fontWeight: 'bold', fontSize: 15, textAlign: 'center' },
+  musterMeta: { color: 'rgba(10,42,74,0.65)', fontSize: 10, marginTop: 3 },
+  filePreview: { width: 210, height: 150, borderRadius: 10, marginBottom: 6, backgroundColor: '#eee9da' },
+  fileChip: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#f7f5f0', borderWidth: 1, borderColor: '#d8cfb4', borderRadius: 10, paddingHorizontal: 10, paddingVertical: 8 },
+  fileChipIcon: { fontSize: 15, marginRight: 7 },
+  fileChipText: { color: '#0A2A4A', fontSize: 13, fontWeight: '600', flexShrink: 1 },
   homeWrap: { marginBottom: 6 },
-  welcomeCard: { backgroundColor: '#0a2e3f', borderRadius: 16, padding: 16, marginBottom: 12, borderLeftWidth: 4, borderLeftColor: '#c9a227', shadowColor: '#000', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.18, shadowRadius: 4, elevation: 3 },
-  welcomeTitle: { color: 'white', fontSize: 18, fontWeight: 'bold', marginBottom: 4 },
-  welcomeText: { color: 'rgba(255,255,255,0.85)', fontSize: 13, lineHeight: 18 },
-  membersTitle: { fontSize: 13, fontWeight: 'bold', color: '#555', marginBottom: 8, marginLeft: 2 },
+  welcomeCard: { backgroundColor: '#ffffff', borderRadius: 16, padding: 16, marginBottom: 12, borderWidth: 1, borderColor: '#e8dfc8', borderLeftWidth: 4, borderLeftColor: '#C9A227', shadowColor: '#000', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.10, shadowRadius: 4, elevation: 3 },
+  welcomeTitle: { color: '#0A2A4A', fontSize: 18, fontWeight: 'bold', marginBottom: 4 },
+  welcomeText: { color: '#5a6b7d', fontSize: 13, lineHeight: 18 },
+  membersTitle: { fontSize: 13, fontWeight: 'bold', color: '#0A2A4A', marginBottom: 8, marginLeft: 2 },
   membersEmpty: { fontSize: 13, color: 'gray', marginBottom: 10, marginLeft: 2 },
-  memberCard: { backgroundColor: 'white', borderRadius: 14, padding: 12, marginBottom: 10, flexDirection: 'row', alignItems: 'center', shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.1, shadowRadius: 2, elevation: 2 },
-  memberCardName: { fontSize: 16, fontWeight: 'bold' },
+  memberCard: { backgroundColor: 'white', borderWidth: 1, borderColor: '#e8e2d2', borderRadius: 14, padding: 12, marginBottom: 10, flexDirection: 'row', alignItems: 'center', shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.08, shadowRadius: 2, elevation: 2 },
+  memberCardName: { fontSize: 16, fontWeight: 'bold', color: '#0A2A4A' },
   memberCardRole: { fontSize: 12, color: 'gray', marginTop: 1 },
   agentTag: { backgroundColor: '#e8f0fe', borderRadius: 8, paddingHorizontal: 7, paddingVertical: 2, marginLeft: 8 },
   agentTagText: { fontSize: 10, fontWeight: 'bold', color: '#1a73e8' },
   youTag: { backgroundColor: '#e6f4ea', borderRadius: 8, paddingHorizontal: 7, paddingVertical: 2, marginLeft: 8 },
   youTagText: { fontSize: 10, fontWeight: 'bold', color: '#137333' },
-  inputContainer: { flexDirection: 'row', paddingHorizontal: 10, paddingVertical: 8, backgroundColor: '#e7ebee', alignItems: 'flex-end' },
-  textInput: { flex: 1, backgroundColor: 'white', borderRadius: 24, paddingHorizontal: 16, paddingVertical: 10, marginRight: 8, fontSize: 15, color: '#1c2733', maxHeight: 110, borderWidth: 1, borderColor: '#dde3e8', shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.08, shadowRadius: 2, elevation: 1 },
-  sendButton: { backgroundColor: '#0e7a5f', width: 46, height: 46, borderRadius: 23, alignItems: 'center', justifyContent: 'center', shadowColor: '#000', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.2, shadowRadius: 3, elevation: 3 },
-  sendButtonText: { color: 'white', fontWeight: 'bold', fontSize: 17, marginLeft: 2 },
+  inputContainer: { flexDirection: 'row', paddingHorizontal: 10, paddingVertical: 8, backgroundColor: '#f7f5f0', alignItems: 'flex-end' },
+  attachButton: { backgroundColor: '#ffffff', width: 46, height: 46, borderRadius: 23, borderWidth: 1, borderColor: '#ddd3b8', alignItems: 'center', justifyContent: 'center', marginRight: 8 },
+  attachButtonText: { fontSize: 18 },
+  textInput: { flex: 1, backgroundColor: 'white', borderRadius: 24, paddingHorizontal: 16, paddingVertical: 10, marginRight: 8, fontSize: 15, color: '#20303f', maxHeight: 110, borderWidth: 1, borderColor: '#ddd3b8', shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.06, shadowRadius: 2, elevation: 1 },
+  sendButton: { backgroundColor: '#C9A227', width: 46, height: 46, borderRadius: 23, alignItems: 'center', justifyContent: 'center', shadowColor: '#000', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.2, shadowRadius: 3, elevation: 3 },
+  sendButtonText: { color: '#0A2A4A', fontWeight: 'bold', fontSize: 17, marginLeft: 2 },
   drawerRoot: { position: 'absolute', top: 0, bottom: 0, left: 0, right: 0, zIndex: 50 },
   backdrop: { position: 'absolute', top: 0, bottom: 0, left: 0, right: 0, backgroundColor: '#000' },
   drawer: { position: 'absolute', top: 0, bottom: 0, left: 0, width: DRAWER_WIDTH, backgroundColor: 'white', shadowColor: '#000', shadowOffset: { width: 2, height: 0 }, shadowOpacity: 0.25, shadowRadius: 6, elevation: 8 },
-  drawerHeader: { backgroundColor: '#0a2e3f', padding: 16, paddingTop: 22 },
-  drawerBrand: { color: 'white', fontSize: 17, fontWeight: 'bold' },
-  drawerBrandSub: { color: 'rgba(255,255,255,0.75)', fontSize: 11, marginTop: 2 },
+  drawerHeader: { backgroundColor: '#ffffff', padding: 16, paddingTop: 22, borderBottomWidth: 3, borderBottomColor: '#C9A227' },
+  drawerBrand: { color: '#0A2A4A', fontSize: 17, fontWeight: 'bold' },
+  drawerBrandSub: { color: '#6b7a89', fontSize: 11, marginTop: 2 },
   drawerUserRow: { flexDirection: 'row', alignItems: 'center', marginTop: 14 },
-  userAvatar: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#0e7a5f', alignItems: 'center', justifyContent: 'center' },
-  userAvatarText: { color: 'white', fontWeight: 'bold', fontSize: 13 },
-  drawerUserName: { color: 'white', fontSize: 15, fontWeight: 'bold' },
-  drawerUserSub: { color: 'rgba(255,255,255,0.7)', fontSize: 11 },
+  drawerUserName: { color: '#0A2A4A', fontSize: 15, fontWeight: 'bold' },
+  drawerUserSub: { color: '#6b7a89', fontSize: 11 },
   drawerItem: { paddingHorizontal: 14, paddingVertical: 12, flexDirection: 'row', alignItems: 'center', borderBottomWidth: 1, borderColor: '#f2f2f2' },
-  drawerItemActive: { backgroundColor: '#e9edef' },
+  drawerItemActive: { backgroundColor: '#f6efdd' },
   drawerItemSub: { fontSize: 11, color: 'gray', marginTop: 1 },
-  drawerIcon: { fontSize: 20, color: '#0a2e3f', width: 38, textAlign: 'center' },
+  drawerIcon: { fontSize: 20, color: '#0A2A4A', width: 38, textAlign: 'center' },
   drawerDivider: { height: 8, backgroundColor: '#f0f2f5' },
   sidebarSectionTitle: { paddingHorizontal: 14, paddingTop: 12, paddingBottom: 4, fontSize: 12, color: 'gray', fontWeight: 'bold' },
-  contactName: { fontSize: 16 },
+  contactName: { fontSize: 16, color: '#0A2A4A' },
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', alignItems: 'center' },
   modalContent: { width: '86%', backgroundColor: 'white', padding: 20, borderRadius: 12 },
-  modalTitle: { fontSize: 18, fontWeight: 'bold', marginBottom: 10 },
+  modalTitle: { fontSize: 18, fontWeight: 'bold', marginBottom: 10, color: '#0A2A4A' },
   settingsNote: { fontSize: 12, color: 'gray', marginBottom: 12, lineHeight: 16 },
   keyBlock: { marginBottom: 16 },
-  keyLabel: { fontSize: 15, fontWeight: 'bold' },
+  keyLabel: { fontSize: 15, fontWeight: 'bold', color: '#0A2A4A' },
   keyInput: { borderWidth: 1, borderColor: '#ccc', borderRadius: 8, marginTop: 8, paddingHorizontal: 10, paddingVertical: 9, fontSize: 14, backgroundColor: '#fafafa' },
-  bellButton: { paddingVertical: 6, paddingHorizontal: 8, borderRadius: 8, backgroundColor: '#e9edef' },
+  photoRow: { flexDirection: 'row', alignItems: 'center', marginTop: 10 },
+  photoButton: { marginLeft: 14, backgroundColor: '#0A2A4A', borderRadius: 8, paddingHorizontal: 14, paddingVertical: 10 },
+  photoButtonText: { color: 'white', fontWeight: 'bold', fontSize: 13 },
+  bellButton: { paddingVertical: 6, paddingHorizontal: 8, borderRadius: 8, backgroundColor: '#f3eee1' },
   bellButtonText: { fontSize: 17 },
   notifRow: { flexDirection: 'row', alignItems: 'center' },
   notifHint: { fontSize: 12, color: 'gray', marginTop: 3, lineHeight: 16, paddingRight: 10 },
