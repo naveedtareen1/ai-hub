@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { View, Text, TextInput, Button, FlatList, StyleSheet, TouchableOpacity, SafeAreaView, KeyboardAvoidingView, Platform, ScrollView, Modal, Alert, Animated, LayoutAnimation, UIManager, Dimensions, Switch } from 'react-native';
+import { View, Text, TextInput, Button, FlatList, StyleSheet, TouchableOpacity, SafeAreaView, KeyboardAvoidingView, Platform, ScrollView, Modal, Alert, Animated, LayoutAnimation, UIManager, Dimensions, Switch, Keyboard } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getFirestore, collection, doc, addDoc, setDoc, getDoc, onSnapshot, query, orderBy, limit, serverTimestamp } from 'firebase/firestore';
@@ -271,6 +271,21 @@ export default function App() {
   }, []);
 
   useEffect(() => { userNameRef.current = userName; }, [userName]);
+
+  // Keep the conversation pinned to the newest message whenever the
+  // keyboard opens — without this, the keyboard covers the input bar and
+  // the latest messages on Android.
+  useEffect(() => {
+    const evtShow = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const sub = Keyboard.addListener(evtShow, () => {
+      setTimeout(() => {
+        if (flatListRef.current) {
+          try { flatListRef.current.scrollToEnd({ animated: true }); } catch (e) { /* list not ready */ }
+        }
+      }, 60);
+    });
+    return () => { if (sub && sub.remove) sub.remove(); };
+  }, []);
 
   // Notification detection for the shared group room. The FIRST snapshot
   // only seeds the seen-set — history must never notify. Later snapshots
@@ -597,7 +612,7 @@ export default function App() {
       <MessageItem
         item={item}
         isMe={isMe}
-        avatarName={item.isBot ? item.senderName : null}
+        avatarName={item.senderName}
       />
     );
   };
@@ -632,7 +647,7 @@ export default function App() {
         </TouchableOpacity>
       </View>
 
-      <KeyboardAvoidingView style={styles.chatArea} behavior={Platform.OS === 'ios' ? 'padding' : null}>
+      <KeyboardAvoidingView style={styles.chatArea} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
         <FlatList
           ref={flatListRef}
           data={getChatMessages()}
@@ -640,6 +655,7 @@ export default function App() {
           keyExtractor={item => item.id}
           contentContainerStyle={styles.messageList}
           ListHeaderComponent={renderDashboardHome}
+          onLayout={() => { if (flatListRef.current) flatListRef.current.scrollToEnd({ animated: false }); }}
           onContentSizeChange={() => { if (flatListRef.current) flatListRef.current.scrollToEnd({ animated: true }); }}
         />
 
@@ -649,11 +665,19 @@ export default function App() {
             style={styles.textInput}
             value={inputText}
             onChangeText={setInputText}
-            placeholder="Message Group"
-            onSubmitEditing={sendMessage}
+            placeholder="Message…"
+            placeholderTextColor="#8a94a0"
+            multiline={true}
+            onFocus={() => {
+              setTimeout(() => {
+                if (flatListRef.current) {
+                  try { flatListRef.current.scrollToEnd({ animated: true }); } catch (e) { /* ignore */ }
+                }
+              }, 80);
+            }}
           />
           <TouchableOpacity onPress={sendMessage} style={styles.sendButton}>
-            <Text style={styles.sendButtonText}>Send</Text>
+            <Text style={styles.sendButtonText}>➤</Text>
           </TouchableOpacity>
         </View>
       </KeyboardAvoidingView>
@@ -791,33 +815,33 @@ export default function App() {
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#f0f2f5' },
-  header: { paddingHorizontal: 14, paddingVertical: 12, backgroundColor: '#075e54', flexDirection: 'row', alignItems: 'center', overflow: 'hidden' },
-  headerCircle: { position: 'absolute', right: -30, top: -45, width: 130, height: 130, borderRadius: 65, backgroundColor: 'rgba(255,255,255,0.07)' },
-  headerAccent: { position: 'absolute', left: 0, right: 0, bottom: 0, height: 3, backgroundColor: '#128c7e' },
+  container: { flex: 1, backgroundColor: '#e9edf1' },
+  header: { paddingHorizontal: 14, paddingVertical: 12, backgroundColor: '#0a2e3f', flexDirection: 'row', alignItems: 'center', overflow: 'hidden' },
+  headerCircle: { position: 'absolute', right: -30, top: -45, width: 130, height: 130, borderRadius: 65, backgroundColor: 'rgba(201,162,39,0.14)' },
+  headerAccent: { position: 'absolute', left: 0, right: 0, bottom: 0, height: 3, backgroundColor: '#c9a227' },
   headerTitle: { color: 'white', fontSize: 18, fontWeight: 'bold' },
   headerSubtitle: { color: 'rgba(255,255,255,0.75)', fontSize: 11, marginTop: 1 },
   menuButton: { paddingVertical: 6, paddingHorizontal: 8, marginRight: 8, backgroundColor: 'rgba(255,255,255,0.15)', borderRadius: 8 },
   menuButtonText: { color: 'white', fontSize: 18, fontWeight: 'bold' },
   addButton: { padding: 8, backgroundColor: 'rgba(255,255,255,0.2)', borderRadius: 8 },
   addButtonText: { color: 'white', fontWeight: 'bold' },
-  chatArea: { flex: 1, backgroundColor: '#ece5dd' },
-  chatHeader: { paddingHorizontal: 14, paddingVertical: 9, backgroundColor: '#f7f7f7', borderBottomWidth: 1, borderColor: '#ddd', flexDirection: 'row', alignItems: 'center' },
-  chatHeaderText: { fontSize: 16, fontWeight: 'bold' },
-  chatHeaderSub: { fontSize: 12, color: '#128c7e', marginTop: 1 },
-  groupAvatar: { width: 38, height: 38, borderRadius: 19, backgroundColor: '#075e54', alignItems: 'center', justifyContent: 'center' },
+  chatArea: { flex: 1, backgroundColor: '#e7ebee' },
+  chatHeader: { paddingHorizontal: 14, paddingVertical: 9, backgroundColor: '#ffffff', borderBottomWidth: 1, borderColor: '#dde3e8', flexDirection: 'row', alignItems: 'center' },
+  chatHeaderText: { fontSize: 16, fontWeight: 'bold', color: '#12222e' },
+  chatHeaderSub: { fontSize: 12, color: '#0e7a5f', marginTop: 1 },
+  groupAvatar: { width: 38, height: 38, borderRadius: 19, backgroundColor: '#0a2e3f', alignItems: 'center', justifyContent: 'center' },
   groupAvatarText: { color: 'white', fontWeight: 'bold', fontSize: 13 },
   messageList: { padding: 14 },
   botRow: { flexDirection: 'row', alignItems: 'flex-end', marginBottom: 10, paddingRight: 40 },
   myRow: { alignItems: 'flex-end', marginBottom: 10 },
-  messageBubble: { maxWidth: '82%', paddingHorizontal: 12, paddingVertical: 9, borderRadius: 16, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.12, shadowRadius: 2, elevation: 2 },
-  myMessage: { backgroundColor: '#dcf8c6', borderBottomRightRadius: 4 },
+  messageBubble: { maxWidth: '82%', paddingHorizontal: 12, paddingVertical: 9, borderRadius: 18, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.14, shadowRadius: 3, elevation: 2 },
+  myMessage: { backgroundColor: '#d3f1da', borderBottomRightRadius: 4 },
   botMessage: { backgroundColor: 'white', borderBottomLeftRadius: 4 },
   messageSender: { fontSize: 12, fontWeight: 'bold', marginBottom: 2 },
-  messageText: { fontSize: 15 },
-  messageTime: { fontSize: 10, color: 'gray', alignSelf: 'flex-end', marginTop: 5 },
+  messageText: { fontSize: 15, color: '#1c2733', lineHeight: 21 },
+  messageTime: { fontSize: 10, color: '#7d8894', alignSelf: 'flex-end', marginTop: 5 },
   homeWrap: { marginBottom: 6 },
-  welcomeCard: { backgroundColor: '#075e54', borderRadius: 14, padding: 16, marginBottom: 12, shadowColor: '#000', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.15, shadowRadius: 3, elevation: 3 },
+  welcomeCard: { backgroundColor: '#0a2e3f', borderRadius: 16, padding: 16, marginBottom: 12, borderLeftWidth: 4, borderLeftColor: '#c9a227', shadowColor: '#000', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.18, shadowRadius: 4, elevation: 3 },
   welcomeTitle: { color: 'white', fontSize: 18, fontWeight: 'bold', marginBottom: 4 },
   welcomeText: { color: 'rgba(255,255,255,0.85)', fontSize: 13, lineHeight: 18 },
   membersTitle: { fontSize: 13, fontWeight: 'bold', color: '#555', marginBottom: 8, marginLeft: 2 },
@@ -829,25 +853,25 @@ const styles = StyleSheet.create({
   agentTagText: { fontSize: 10, fontWeight: 'bold', color: '#1a73e8' },
   youTag: { backgroundColor: '#e6f4ea', borderRadius: 8, paddingHorizontal: 7, paddingVertical: 2, marginLeft: 8 },
   youTagText: { fontSize: 10, fontWeight: 'bold', color: '#137333' },
-  inputContainer: { flexDirection: 'row', padding: 10, backgroundColor: '#f0f0f0', alignItems: 'center' },
-  textInput: { flex: 1, backgroundColor: 'white', borderRadius: 20, paddingHorizontal: 15, paddingVertical: 10, marginRight: 10 },
-  sendButton: { backgroundColor: '#128c7e', borderRadius: 20, paddingHorizontal: 20, paddingVertical: 10 },
-  sendButtonText: { color: 'white', fontWeight: 'bold' },
+  inputContainer: { flexDirection: 'row', paddingHorizontal: 10, paddingVertical: 8, backgroundColor: '#e7ebee', alignItems: 'flex-end' },
+  textInput: { flex: 1, backgroundColor: 'white', borderRadius: 24, paddingHorizontal: 16, paddingVertical: 10, marginRight: 8, fontSize: 15, color: '#1c2733', maxHeight: 110, borderWidth: 1, borderColor: '#dde3e8', shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.08, shadowRadius: 2, elevation: 1 },
+  sendButton: { backgroundColor: '#0e7a5f', width: 46, height: 46, borderRadius: 23, alignItems: 'center', justifyContent: 'center', shadowColor: '#000', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.2, shadowRadius: 3, elevation: 3 },
+  sendButtonText: { color: 'white', fontWeight: 'bold', fontSize: 17, marginLeft: 2 },
   drawerRoot: { position: 'absolute', top: 0, bottom: 0, left: 0, right: 0, zIndex: 50 },
   backdrop: { position: 'absolute', top: 0, bottom: 0, left: 0, right: 0, backgroundColor: '#000' },
   drawer: { position: 'absolute', top: 0, bottom: 0, left: 0, width: DRAWER_WIDTH, backgroundColor: 'white', shadowColor: '#000', shadowOffset: { width: 2, height: 0 }, shadowOpacity: 0.25, shadowRadius: 6, elevation: 8 },
-  drawerHeader: { backgroundColor: '#075e54', padding: 16, paddingTop: 22 },
+  drawerHeader: { backgroundColor: '#0a2e3f', padding: 16, paddingTop: 22 },
   drawerBrand: { color: 'white', fontSize: 17, fontWeight: 'bold' },
   drawerBrandSub: { color: 'rgba(255,255,255,0.75)', fontSize: 11, marginTop: 2 },
   drawerUserRow: { flexDirection: 'row', alignItems: 'center', marginTop: 14 },
-  userAvatar: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#128c7e', alignItems: 'center', justifyContent: 'center' },
+  userAvatar: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#0e7a5f', alignItems: 'center', justifyContent: 'center' },
   userAvatarText: { color: 'white', fontWeight: 'bold', fontSize: 13 },
   drawerUserName: { color: 'white', fontSize: 15, fontWeight: 'bold' },
   drawerUserSub: { color: 'rgba(255,255,255,0.7)', fontSize: 11 },
   drawerItem: { paddingHorizontal: 14, paddingVertical: 12, flexDirection: 'row', alignItems: 'center', borderBottomWidth: 1, borderColor: '#f2f2f2' },
   drawerItemActive: { backgroundColor: '#e9edef' },
   drawerItemSub: { fontSize: 11, color: 'gray', marginTop: 1 },
-  drawerIcon: { fontSize: 20, color: '#075e54', width: 38, textAlign: 'center' },
+  drawerIcon: { fontSize: 20, color: '#0a2e3f', width: 38, textAlign: 'center' },
   drawerDivider: { height: 8, backgroundColor: '#f0f2f5' },
   sidebarSectionTitle: { paddingHorizontal: 14, paddingTop: 12, paddingBottom: 4, fontSize: 12, color: 'gray', fontWeight: 'bold' },
   contactName: { fontSize: 16 },
